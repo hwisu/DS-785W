@@ -26,14 +26,14 @@ b { font-weight: 600; }
 <ul>
 <li><b>USB:</b> plug in your DS-785W and scan immediately &mdash; no Epson software required.</li>
 <li><b>Wi-Fi:</b> keep the Mac and scanner on the same network and allow Local Network access when prompted.</li>
-<li><b>Two modes:</b> choose <b>300 dpi 고속</b> for maximum hardware speed, or <b>1200 dpi 고급</b> for Mac optical restoration and searchable PDF OCR.</li>
+<li><b>Two modes:</b> choose <b>300 dpi 고속</b> for maximum hardware speed, or <b>600 dpi 고급</b> for Mac optical restoration and searchable PDF OCR.</li>
 </ul>
 <h2>Command-line tool (ds785w)</h2>
 <p>If you kept the optional CLI checked, you can run:</p>
 <pre>ds785w discover
 ds785w status
 ds785w scan --preset fast-300
-ds785w scan --preset hq-1200 --out ~/Desktop</pre>
+ds785w hq -o ~/Desktop</pre>
 <h2>Uninstall</h2>
 <pre>sudo rm -rf "/Applications/DS-785W Studio.app" /usr/local/bin/ds785w</pre>
 <p>Documentation and source code:<br>

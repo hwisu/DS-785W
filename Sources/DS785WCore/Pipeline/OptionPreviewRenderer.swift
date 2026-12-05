@@ -64,6 +64,9 @@ public struct OptionPreviewMetrics: Sendable, Equatable {
 
     public var summaryBadges: [String] {
         var badges: [String] = []
+        if colorMode == .autoColor {
+            badges.append("색상 자동 분리")
+        }
         badges.append("종이 \(beforePaperLuma)→\(afterPaperLuma) (\(paperToneShort))")
         if bleedReductionPercent >= 5 {
             badges.append("뒷면 비침 -\(bleedReductionPercent)%")
@@ -200,7 +203,6 @@ public enum OptionPreviewRenderer {
             ? Int((((beforeHalftoneSD - afterHalftoneSD) / beforeHalftoneSD) * 100.0).rounded())
             : 0
 
-        let finalMode: ScanColorMode = (colorMode == .autoColor) ? .color24 : colorMode
         return OptionPreviewMetrics(
             beforePaperLuma: max(0, min(255, Int(beforePaper.rounded()))),
             afterPaperLuma: max(0, min(255, Int(afterPaper.rounded()))),
@@ -208,7 +210,7 @@ public enum OptionPreviewRenderer {
             textContrastChangePercent: max(-90, min(300, textChange)),
             diagramBoxDelta: max(0, diagramDelta),
             halftoneReductionPercent: max(-100, min(100, halftoneReduction)),
-            colorMode: finalMode,
+            colorMode: colorMode,
             descreeningEnabled: adjustments.descreening
         )
     }

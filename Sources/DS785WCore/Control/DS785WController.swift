@@ -733,20 +733,61 @@ public final class DS785WController: @unchecked Sendable {
         guard !busy else { return }
 
         let cfg = store.load()
-        guard cfg.resolvedConnectionMode != .usb else { return }
-        let host: String? = {
-            if let hostOverride, !hostOverride.isEmpty { return HybridDiscovery.sanitizeHost(hostOverride) }
-            let cleanPref = HybridDiscovery.sanitizeHost(cfg.preferredScannerIP)
-            if !cleanPref.isEmpty { return cleanPref }
-            if case let .network(h, _, _, _) = cfg.preferredConnection { return h }
-            return HybridDiscovery.registeredEpsonScan2Hosts().first
-        }()
+        let mode = cfg.resolvedConnectionMode
 
-        guard let host, !host.isEmpty else { return }
-        let client = ESCLClient(host: host, port: 80, useHTTPS: false)
-        guard let status = try? await client.fetchStatus() else { return }
+        var loadedResult: Bool?
+        var isIdle = true
+        var scanTarget: ScannerConnectionTarget?
 
-        let loaded = status.isPaperLoaded
+        // 1. Try Wi-Fi eSCL zero-lock status first when in Wi-Fi mode (or Auto mode with a configured host)
+        if mode != .usb {
+            let host: String? = {
+                if let hostOverride, !hostOverride.isEmpty { return HybridDiscovery.sanitizeHost(hostOverride) }
+                let cleanPref = HybridDiscovery.sanitizeHost(cfg.preferredScannerIP)
+                if !cleanPref.isEmpty { return cleanPref }
+                if case let .network(h, _, _, _) = cfg.preferredConnection { return h }
+                return HybridDiscovery.registeredEpsonScan2Hosts().first
+            }()
+            if let host, !host.isEmpty {
+                let client = ESCLClient(host: host, port: 80, useHTTPS: false)
+                if let status = try? await client.fetchStatus() {
+                    loadedResult = status.isPaperLoaded
+                    isIdle = status.isIdle
+                    if mode == .wifi {
+                        scanTarget = .network(host: host, esciPort: DS785WConstants.esciNetworkPort, esclPort: 80)
+                    }
+                }
+            }
+        }
+
+        // 2. USB Inquiry/Warm STAT poll (works natively with zero Epson software when USB DS-785W is attached)
+        if loadedResult == nil, mode != .wifi, let usbTarget = HybridDiscovery.discoverUSB().first {
+            let usbLoaded: Bool? = await withCheckedContinuation { cont in
+                hardwareScanQueue.async { [weak self] in
+                    guard let self else { cont.resume(returning: nil); return }
+                    let currentlyBusy = self.stateLock.withLock { self.isBusyScanning }
+                    guard !currentlyBusy else { cont.resume(returning: nil); return }
+                    if let warm = self.warmSession, self.warmTarget == usbTarget, warm.isSessionOpenAndCaptured {
+                        cont.resume(returning: warm.pollDocumentLoaded())
+                        return
+                    }
+                    let polled = ScannerMonitorCoordinator.withExclusiveSession(for: usbTarget) { () -> Bool? in
+                        guard let session = try? ESCI2Session(target: usbTarget),
+                              (try? session.open(capture: false)) != nil else { return nil }
+                        defer { session.close() }
+                        return session.pollDocumentLoaded()
+                    }
+                    cont.resume(returning: polled)
+                }
+            }
+            if let usbLoaded {
+                loadedResult = usbLoaded
+                isIdle = true
+                scanTarget = usbTarget
+            }
+        }
+
+        guard let loaded = loadedResult else { return }
         let transitionedToLoaded = loaded && !lastPaperLoadedState
         lastPaperLoadedState = loaded
 
@@ -754,11 +795,9 @@ public final class DS785WController: @unchecked Sendable {
             self.onPaperDetectedStateChange?(loaded)
         }
 
-        if transitionedToLoaded && autoTriggerScan && status.isIdle {
+        if transitionedToLoaded && autoTriggerScan && isIdle {
             let preset = cfg.presets.first(where: { $0.id == cfg.defaultPresetID }) ?? cfg.presets.first ?? ScanPreset.builtInDefaults[0]
             onLogMessage?("급지대 용지 감지됨 -> '\(preset.name)' 자동 스캔 시작")
-            let fallbackNet = ScannerConnectionTarget.network(host: host, esciPort: DS785WConstants.esciNetworkPort, esclPort: 80)
-            let scanTarget: ScannerConnectionTarget? = (cfg.resolvedConnectionMode == .wifi) ? fallbackNet : nil
             _ = try? await executePreset(
                 preset,
                 targetOverride: scanTarget,

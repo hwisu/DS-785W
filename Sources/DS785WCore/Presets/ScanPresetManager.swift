@@ -151,13 +151,13 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
             id: "fast-300",
             name: "300 dpi 고속",
             symbolName: "bolt.fill",
-            summary: "일상 문서 권장 · 고속 하드웨어 처리 · 한/영 검색 PDF",
+            summary: "일상 문서 권장 · 고속 스캔 · 색상 자동 분리 · 한/영 검색 PDF",
             assignedButtonID: 1,
             scanParameters: ScanParameters(
                 pipelineMode: .scannerHardware,
                 dpi: 300,
                 duplex: true,
-                colorMode: .color24,
+                colorMode: .autoColor,
                 transferFormat: .hardwareJPEG,
                 jpegQuality: 90,
                 skipHardwareEnhancement: false,
@@ -165,7 +165,7 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
                 inscribedAutoCrop: true,
                 hardwareSkewCorrection: true,
                 doubleFeedPolicy: .standard,
-                skipBlankPagesHardware: true
+                skipBlankPagesHardware: false
             ),
             postProcessing: PostProcessingOptions(
                 macToneProfile: .faithfulNatural,
@@ -174,7 +174,7 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
                 edgeCleanupPx: 0,
                 skipBlankPagesSoftware: true,
                 enableVisionOCR: true,
-                pdfJPEGCompressionQuality: 0.88,
+                pdfJPEGCompressionQuality: 0.85,
                 adjustments: ImageAdjustments.defaults(for: .scannerHardware)
             ),
             outputRule: OutputRoutingRule(
@@ -185,19 +185,19 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
             )
         ),
         ScanPreset(
-            id: "hq-1200",
-            name: "1200 dpi 고급",
+            id: "hq-600",
+            name: "600 dpi 고급",
             symbolName: "sparkles",
-            summary: "책·중요 문서 권장 · 순백 배경·글자 보정 · 1200dpi 한/영 검색 PDF",
+            summary: "책·중요 문서 권장 · 순백 배경·글자 보정 · 색상 자동 분리 · 600dpi 검색 PDF",
             assignedButtonID: 2,
             scanParameters: ScanParameters(
                 pipelineMode: .macDirectISP,
-                dpi: 1200,
+                dpi: 600,
                 duplex: true,
-                colorMode: .color24,
-                transferFormat: .rawLossless,
+                colorMode: .autoColor,
+                transferFormat: .hardwareJPEG,
                 jpegQuality: 98,
-                skipHardwareEnhancement: true,
+                skipHardwareEnhancement: false,
                 autoCrop: true,
                 doubleFeedPolicy: .standard
             ),
@@ -207,10 +207,10 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
                 enableSoftwareDeskew: true,
                 bleedThroughSuppression: true,
                 bleedThroughStrength: 0.22,
-                edgeCleanupPx: 14,
+                edgeCleanupPx: 8,
                 skipBlankPagesSoftware: true,
                 enableVisionOCR: true,
-                pdfJPEGCompressionQuality: 0.88,
+                pdfJPEGCompressionQuality: 0.85,
                 adjustments: ImageAdjustments.defaults(for: .macDirectISP)
             ),
             outputRule: OutputRoutingRule(
@@ -249,7 +249,7 @@ public struct ScanHistoryEntry: Identifiable, Codable, Sendable {
 }
 
 public struct DS785WAppConfig: Codable, Sendable {
-    public static let currentSchemaVersion = 9
+    public static let currentSchemaVersion = 10
 
     public var schemaVersion: Int?
     public var connectionMode: ScannerConnectionMode?
@@ -329,7 +329,7 @@ public final class ScanPresetStore {
         let savedVersion = decoded.schemaVersion ?? 1
         if savedVersion < DS785WAppConfig.currentSchemaVersion {
             let hasCorePresets = decoded.presets.contains(where: { $0.id == "fast-300" })
-                && decoded.presets.contains(where: { $0.id == "hq-1200" })
+                && decoded.presets.contains(where: { $0.id == "hq-600" || $0.id == "hq-1200" })
             if savedVersion < 5 || !hasCorePresets {
                 let preservedDir = decoded.presets.first?.outputRule.outputDirectory
                 var migratedDefaults = ScanPreset.builtInDefaults
@@ -339,13 +339,18 @@ public final class ScanPresetStore {
                     }
                 }
                 decoded.presets = migratedDefaults
-                if decoded.defaultPresetID != "hq-1200" {
+                if decoded.defaultPresetID == "hq-1200" || decoded.defaultPresetID == "hq-600" {
+                    decoded.defaultPresetID = "hq-600"
+                } else {
                     decoded.defaultPresetID = "fast-300"
                 }
             } else {
-                // Non-destructive v5..v8 -> v9 migration: preserve user folders, custom profiles & history
-                // while fixing the old `.mixed` `contrast = -8` bug, upgrading `fast-300` JPEG quality (80->90) & OCR,
-                // enabling Finder reveal by default, and tuning `hq-1200` PDF quality.
+                // Non-destructive v5..v9 -> v10 migration: preserve user folders, custom profiles & history
+                // while migrating `hq-1200` -> `hq-600`, enabling 3-way auto color separation by default,
+                // and calibrating PDF JPEG quality to 0.85.
+                if decoded.defaultPresetID == "hq-1200" {
+                    decoded.defaultPresetID = "hq-600"
+                }
                 for idx in decoded.presets.indices {
                     decoded.presets[idx].outputRule.format = .searchablePDF
                     if var adj = decoded.presets[idx].postProcessing.adjustments, adj.contrast == -8 {
@@ -363,15 +368,34 @@ public final class ScanPresetStore {
                         if savedVersion < 9 {
                             decoded.presets[idx].postProcessing.enableVisionOCR = true
                             decoded.presets[idx].outputRule.openInFinderAfterSave = true
+                        }
+                        if savedVersion < 10 {
+                            if decoded.presets[idx].scanParameters.colorMode == .color24 {
+                                decoded.presets[idx].scanParameters.colorMode = .autoColor
+                            }
+                            decoded.presets[idx].postProcessing.pdfJPEGCompressionQuality = 0.85
                             decoded.presets[idx].summary = ScanPreset.builtInDefaults[0].summary
                         }
                     }
-                    if decoded.presets[idx].id == "hq-1200" {
-                        if decoded.presets[idx].postProcessing.pdfJPEGCompressionQuality >= 0.94 {
-                            decoded.presets[idx].postProcessing.pdfJPEGCompressionQuality = 0.88
+                    if decoded.presets[idx].id == "hq-1200" || decoded.presets[idx].id == "hq-600" {
+                        decoded.presets[idx].id = "hq-600"
+                        if decoded.presets[idx].name.contains("1200") {
+                            decoded.presets[idx].name = "600 dpi 고급"
+                        }
+                        if decoded.presets[idx].scanParameters.dpi == 1200 {
+                            decoded.presets[idx].scanParameters.dpi = 600
                         }
                         if savedVersion < 9 {
                             decoded.presets[idx].outputRule.openInFinderAfterSave = true
+                        }
+                        if savedVersion < 10 {
+                            if decoded.presets[idx].scanParameters.colorMode == .color24 {
+                                decoded.presets[idx].scanParameters.colorMode = .autoColor
+                            }
+                            decoded.presets[idx].postProcessing.edgeCleanupPx = 8
+                            if decoded.presets[idx].postProcessing.pdfJPEGCompressionQuality >= 0.86 {
+                                decoded.presets[idx].postProcessing.pdfJPEGCompressionQuality = 0.85
+                            }
                             decoded.presets[idx].summary = ScanPreset.builtInDefaults[1].summary
                         }
                     }

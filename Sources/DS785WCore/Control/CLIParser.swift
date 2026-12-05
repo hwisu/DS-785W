@@ -3,7 +3,7 @@ import CoreGraphics
 import ImageIO
 
 public enum DS785WCLIVersion {
-    public static let current = "1.1.0"
+    public static let current = "1.2.0"
 }
 
 /// Structured command-line arguments with strict separation between boolean flags and key-value options
@@ -152,14 +152,14 @@ public enum CLIParser {
         if args.command == "fast" {
             requestedID = "fast-300"
         } else if args.command == "hq" {
-            requestedID = "hq-1200"
+            requestedID = "hq-600"
         } else {
             let candidate = args.values["mode"] ?? args.values["preset"] ?? args.positional.first ?? config.defaultPresetID
             switch candidate.lowercased() {
             case "fast", "fast-300", "300":
                 requestedID = "fast-300"
-            case "hq", "hq-1200", "1200", "high":
-                requestedID = "hq-1200"
+            case "hq", "hq-600", "600", "hq-1200", "1200", "high":
+                requestedID = "hq-600"
             default:
                 requestedID = candidate
             }
@@ -167,6 +167,9 @@ public enum CLIParser {
 
         if let found = config.presets.first(where: { $0.id == requestedID }) {
             return found
+        }
+        if requestedID == "hq-600", let legacyFound = config.presets.first(where: { $0.id == "hq-1200" }) {
+            return legacyFound
         }
         if let builtIn = ScanPreset.builtInDefaults.first(where: { $0.id == requestedID }) {
             return builtIn
@@ -186,8 +189,8 @@ public enum CLIParser {
                 if let def = ScanPreset.builtInDefaults.first(where: { $0.id == "fast-300" }) {
                     preset = def
                 }
-            case "hq", "hq-1200", "1200", "high":
-                if let def = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-1200" }) {
+            case "hq", "hq-600", "600", "hq-1200", "1200", "high":
+                if let def = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-600" }) {
                     preset = def
                 }
             default:
@@ -238,6 +241,8 @@ public enum CLIParser {
 
         if let colorRaw = args.values["color"]?.lowercased() {
             switch colorRaw {
+            case "auto", "autocolor", "auto-color":
+                preset.scanParameters.colorMode = .autoColor
             case "color", "color24", "rgb":
                 preset.scanParameters.colorMode = .color24
             case "gray", "grey", "grayscale", "grayscale8":
@@ -245,7 +250,7 @@ public enum CLIParser {
             case "bw", "mono", "mono1", "lineart", "blackwhite":
                 preset.scanParameters.colorMode = .mono1
             default:
-                throw DS785WBridgeError.scanFailed(message: "지원하지 않는 --color 값입니다 (color|gray|bw): \(colorRaw)")
+                throw DS785WBridgeError.scanFailed(message: "지원하지 않는 --color 값입니다 (auto|color|gray|bw): \(colorRaw)")
             }
         }
 
@@ -257,10 +262,8 @@ public enum CLIParser {
 
         if args.flags.contains("skip-blank") {
             preset.postProcessing.skipBlankPagesSoftware = true
-            preset.scanParameters.skipBlankPagesHardware = (preset.scanParameters.pipelineMode == .scannerHardware)
         } else if args.flags.contains("keep-blank") {
             preset.postProcessing.skipBlankPagesSoftware = false
-            preset.scanParameters.skipBlankPagesHardware = false
         }
 
         // Image adjustments
@@ -279,7 +282,7 @@ public enum CLIParser {
                 throw DS785WBridgeError.scanFailed(message: "지원하지 않는 --doc-type 값입니다 (original|text|mixed|photo|form): \(docRaw)")
             }
             adj = adj.applying(docType)
-            if docType == .form && preset.scanParameters.colorMode == .color24 {
+            if docType == .form && (preset.scanParameters.colorMode == .color24 || preset.scanParameters.colorMode == .autoColor) {
                 preset.scanParameters.colorMode = .grayscale8
             }
             touchedAdj = true
@@ -355,7 +358,7 @@ public enum CLIParser {
             adj.dropout = ch
             if ch != .none {
                 adj.colorEnhance = .none
-                if preset.scanParameters.colorMode == .color24 {
+                if preset.scanParameters.colorMode == .color24 || preset.scanParameters.colorMode == .autoColor {
                     preset.scanParameters.colorMode = .grayscale8
                 }
             }
@@ -367,7 +370,7 @@ public enum CLIParser {
             adj.colorEnhance = ch
             if ch != .none {
                 adj.dropout = .none
-                if preset.scanParameters.colorMode == .color24 {
+                if preset.scanParameters.colorMode == .color24 || preset.scanParameters.colorMode == .autoColor {
                     preset.scanParameters.colorMode = .grayscale8
                 }
             }

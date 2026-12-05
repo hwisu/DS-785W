@@ -238,149 +238,107 @@ public enum ESCI2Key {
 
     public static let curatedCatalog: [CapabilityDescriptor] = [
         CapabilityDescriptor(
-            key: skipImageEnhancement,
-            title: "내장 이미지 보정 완전 우회 (Pure RAW)",
-            summary: "스캐너 내부 ISP 보정을 건너뛰고 순수 센서 데이터를 그대로 수신합니다.",
-            category: .sensorAndQuality,
-            hiddenInOfficialUI: true
-        ),
-        CapabilityDescriptor(
             key: jpegQuality,
             title: "하드웨어 JPEG 압축 품질 (1~100)",
-            summary: "공식 드라이버가 300dpi에서 품질을 80으로 강제 하향하는 제한을 풀어 95~100 고화질을 유지합니다.",
+            summary: "공식 드라이버가 300dpi에서 품질을 80으로 강제 하향하는 제한을 풀어 90~100 고화질을 유지합니다.",
             category: .sensorAndQuality,
             hiddenInOfficialUI: true
         ),
         CapabilityDescriptor(
-            key: lightIntensityFB,
-            title: "전면 CIS 광원 밝기 미세 제어",
-            summary: "전면 스캔 LED 광원 세기를 직접 조절합니다.",
+            key: gammaMode,
+            title: "센서 감마 곡선 (UG10 / UG18)",
+            summary: "스캐너 출력 감마를 감마 1.8(UG18) 또는 선형 1.0(UG10)으로 선택합니다.",
             category: .sensorAndQuality,
             hiddenInOfficialUI: true
         ),
         CapabilityDescriptor(
-            key: lightIntensityBack,
-            title: "후면 CIS 광원 밝기 미세 제어",
-            summary: "양면 스캔 시 전·후면 밝기 편차를 하드웨어 광원 단계에서 맞춥니다.",
+            key: colorMatrixMode,
+            title: "공장 보정 색 변환 행렬 (#CMX UNIT)",
+            summary: "CIS 센서 RGB를 표준 sRGB 색공간으로 보정하는 공장 색 변환 행렬입니다.",
             category: .sensorAndQuality,
             hiddenInOfficialUI: true
         ),
         CapabilityDescriptor(
             key: documentTopCorrectionFront,
             title: "전면 상단 스캔 시작 오프셋 영점 보정",
-            summary: "전면 급지 시 문서 상단이 잘리거나 여백이 밀리는 현상을 기구 레지스터로 보정합니다.",
+            summary: "전면 급지 시 문서 상단이 잘리거나 여백이 밀리는 현상을 기구 레지스터(TOPF)로 보정합니다.",
             category: .mechanicalCalibration,
             hiddenInOfficialUI: true
         ),
         CapabilityDescriptor(
             key: documentTopCorrectionBack,
             title: "후면 상단 스캔 시작 오프셋 영점 보정",
-            summary: "후면 급지 시 상단 시작 위치 오차를 독립적으로 보정합니다.",
+            summary: "후면 급지 시 상단 시작 위치 오차를 독립적으로 보정합니다(TOPB).",
             category: .mechanicalCalibration,
             hiddenInOfficialUI: true
         ),
         CapabilityDescriptor(
             key: documentDriveCorrectionFront,
-            title: "전면 모터 이송 배율(세로 비율) 보정",
-            summary: "롤러 마모 등에 따른 세로 길이 늘어남/줄어듦을 모터 이송 보정치로 맞춥니다.",
-            category: .mechanicalCalibration,
-            hiddenInOfficialUI: true
-        ),
-        CapabilityDescriptor(
-            key: documentDriveCorrectionBack,
-            title: "후면 모터 이송 배율(세로 비율) 보정",
-            summary: "후면 세로 비율 오차를 독립 보정합니다.",
+            title: "모터 이송 배율(세로 비율) 보정",
+            summary: "롤러 마모 등에 따른 세로 길이 늘어남/줄어듦을 단일 급지 모터 이송 보정치(MAGF)로 맞춥니다.",
             category: .mechanicalCalibration,
             hiddenInOfficialUI: true
         ),
         CapabilityDescriptor(
             key: autoCroppingInscribed,
-            title: "하드웨어 내접(Inscribed) 자동 크롭",
-            summary: "기울어진 원고에서 바깥 검은 삼각형 여백이 남지 않도록 원고 안쪽 경계로 깔끔히 크롭합니다.",
+            title: "하드웨어 내접 자동 재단 마진 (#CRP)",
+            summary: "기울어진 원고에서 바깥 배경 여백이 남지 않도록 음수 크롭 마진으로 원고 안쪽 경계를 잘라냅니다.",
             category: .mechanicalCalibration,
             hiddenInOfficialUI: true
         ),
         CapabilityDescriptor(
             key: overScan,
             title: "오버스캔 (경계 바깥 여유 스캔)",
-            summary: "원고 상하좌우 끝단 잘림을 막기 위해 경계 너머까지 여유 있게 캡처합니다.",
+            summary: "원고 상하좌우 끝단 잘림을 막고 600dpi Mac 자동 재단을 위해 경계 너머까지 캡처합니다.",
             category: .mechanicalCalibration,
             hiddenInOfficialUI: true
         ),
         CapabilityDescriptor(
-            key: doubleFeedDetectionRangeOffset,
-            title: "초음파 이중급지 감지 시작 위치 (mm)",
-            summary: "영수증·포스트잇·견출지가 붙은 상단 구간을 건너뛰고 이중급지를 감지합니다.",
+            key: doubleFeedDetection,
+            title: "초음파 이중급지 감지 (#ADF DFL0/DFL1)",
+            summary: "두 장이 겹쳐 급지될 때 초음파 센서로 즉시 감지합니다 (0=끔, 1=표준).",
             category: .protectionAndFeed,
-            hiddenInOfficialUI: true
-        ),
-        CapabilityDescriptor(
-            key: doubleFeedDetectionRangeLength,
-            title: "초음파 이중급지 감지 구간 길이 (mm)",
-            summary: "특정 구간에서만 초음파 센서를 활성화해 오탐 정지를 방지합니다.",
-            category: .protectionAndFeed,
-            hiddenInOfficialUI: true
-        ),
-        CapabilityDescriptor(
-            key: behaviorWhenDoubleFeed,
-            title: "이중급지 감지 시 동작 정책",
-            summary: "이중급지 감지 즉시 급지를 멈출지, 경고 후 계속 스캔할지 결정합니다.",
-            category: .protectionAndFeed,
-            hiddenInOfficialUI: true
+            hiddenInOfficialUI: false
         ),
         CapabilityDescriptor(
             key: adfPaperProtection,
-            title: "원고 보호(구겨짐·스테이플 감지) 민감도",
-            summary: "급지 이상음/기울어짐 발생 시 원고가 찢어지기 전에 즉시 정지시키는 민감도입니다.",
+            title: "원고 보호 (#APL ESP)",
+            summary: "급지 이상·구겨짐·스테이플 발생 시 원고가 찢어지기 전에 급지를 정지합니다 (0=끔, 1=켬).",
             category: .protectionAndFeed,
             hiddenInOfficialUI: false
         ),
         CapabilityDescriptor(
             key: laminatedPaperMode,
-            title: "코팅지·특수용지 급지 모드",
-            summary: "코팅된 용지나 사진 원고 급지 시 롤러 미끄러짐과 센서 오작동을 줄입니다.",
+            title: "코팅지·특수용지 급지 모드 (#LAM)",
+            summary: "코팅된 용지나 광택 원고 급지 시 롤러 미끄러짐과 센서 오작동을 줄입니다.",
             category: .protectionAndFeed,
             hiddenInOfficialUI: true
         ),
         CapabilityDescriptor(
-            key: quietMode,
-            title: "저소음·저속 안정 급지 모드",
-            summary: "얇은 종이(갱지·고서)나 야간 작업 시 모터 속도와 소음을 낮춰 안전하게 스캔합니다.",
-            category: .protectionAndFeed,
-            hiddenInOfficialUI: false
-        ),
-        CapabilityDescriptor(
-            key: autoFeedingModeTimeout,
-            title: "자동 급지(AFM) 연속 투입 대기 시간",
-            summary: "급지대에 원고를 올리면 자동 시작하는 AFM 모드의 추가 원고 대기 타이머입니다.",
-            category: .autoFeeding,
+            key: eDocumentMode,
+            title: "전자문서 최적화 모드 (#eDC)",
+            summary: "일반 사무 문서용 스캐너 내부 보정 프로파일을 활성화합니다 (0=끔, 1=켬).",
+            category: .sensorAndQuality,
             hiddenInOfficialUI: true
         ),
         CapabilityDescriptor(
             key: sensorGlassDirtSensitivity,
-            title: "센서 유리 오염 감지 민감도",
-            summary: "CIS 유리면 먼지로 인한 세로줄 발생을 사전에 감지하는 민감도입니다.",
+            title: "센서 유리 오염 감지 민감도 (#GLS)",
+            summary: "CIS 유리면 먼지로 인한 세로줄 발생을 사전에 감지하는 민감도입니다 (0=끔, 1=표준, 2=민감).",
             category: .countersAndHealth,
             hiddenInOfficialUI: false
         ),
         CapabilityDescriptor(
-            key: directPowerOn,
-            title: "전원 연결 시 자동 켜짐 (Direct Power On)",
-            summary: "멀티탭/스마트플러그 전원이 들어오면 본체 전원 버튼을 누르지 않아도 즉시 켜집니다.",
-            category: .powerAndSystem,
-            hiddenInOfficialUI: true
-        ),
-        CapabilityDescriptor(
             key: powerSaveTime,
-            title: "절전(슬립) 진입 시간 (분)",
-            summary: "대기 상태에서 절전 모드로 전환되는 시간을 설정합니다.",
+            title: "절전(슬립) 진입 시간 (1~120분)",
+            summary: "대기 상태에서 절전 모드로 전환되는 시간을 설정합니다 (#SAV).",
             category: .powerAndSystem,
             hiddenInOfficialUI: false
         ),
         CapabilityDescriptor(
             key: powerOffTime,
-            title: "자동 전원 꺼짐 타이머 (분)",
-            summary: "미사용 시 자동으로 전원을 끄는 시간을 설정합니다 (0 = 끄지 않음).",
+            title: "자동 전원 꺼짐 타이머 (#POF)",
+            summary: "미사용 시 자동으로 전원을 끄는 시간을 설정합니다 (0=끄지 않음, 30/60/120/240/480/720분).",
             category: .powerAndSystem,
             hiddenInOfficialUI: false
         )
@@ -537,7 +495,7 @@ public enum ScanColorMode: String, Codable, CaseIterable, Sendable {
         case .color24: return "24-bit 컬러"
         case .grayscale8: return "8-bit 그레이스케일"
         case .mono1: return "1-bit 흑백(이진화)"
-        case .autoColor: return "자동 컬러/흑백 감지"
+        case .autoColor: return "자동 (컬러·회색조·흑백)"
         }
     }
 }
@@ -733,7 +691,7 @@ public struct PlatenBGLevel: Codable, Hashable, Sendable {
     }
 
     public var lumaUpperBound: UInt8 {
-        UInt8(clamping: min(172, Int(lumaCenter) + lumaHalfRange))
+        UInt8(clamping: min(194, Int(lumaCenter) + lumaHalfRange))
     }
 
     @inline(__always)

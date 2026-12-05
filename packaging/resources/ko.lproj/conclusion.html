@@ -26,14 +26,14 @@ b { font-weight: 600; }
 <ul>
 <li><b>USB 연결:</b> 케이블을 연결하면 별도 드라이버 없이 바로 스캐너를 인식합니다.</li>
 <li><b>Wi-Fi 연결:</b> 같은 네트워크의 DS-785W를 자동 탐색하며, 필요 시 로컬 네트워크 접근 권한을 허용해 주세요.</li>
-<li><b>두 가지 모드:</b> 속도가 중요할 때는 <b>300 dpi 고속</b>, 책·문서 고화질과 검색 가능 PDF가 필요할 때는 <b>1200 dpi 고급</b>을 선택하세요.</li>
+<li><b>두 가지 모드:</b> 속도가 중요할 때는 <b>300 dpi 고속</b>, 책·문서 고화질과 검색 가능 PDF가 필요할 때는 <b>600 dpi 고급</b>을 선택하세요.</li>
 </ul>
 <h2>터미널 도구 (ds785w)</h2>
 <p><code>ds785w</code>를 함께 설치했다면 터미널에서 바로 사용할 수 있습니다:</p>
 <pre>ds785w discover
 ds785w status
 ds785w scan --preset fast-300
-ds785w scan --preset hq-1200 --out ~/Desktop</pre>
+ds785w hq -o ~/Desktop</pre>
 <h2>제거 방법</h2>
 <pre>sudo rm -rf "/Applications/DS-785W Studio.app" /usr/local/bin/ds785w</pre>
 <p>자세한 사용법과 소스 코드:<br>

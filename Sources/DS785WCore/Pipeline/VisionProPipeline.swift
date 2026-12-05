@@ -94,10 +94,10 @@ public final class VisionProPipeline: @unchecked Sendable {
 
     public init() {}
 
-    /// Concurrent page workers: bounded by CPU (half the cores, 2...4) and by RAM (~3 GB peak per 1200 dpi page).
+    /// Concurrent page workers: bounded by CPU (half the cores, 2...6) and by RAM (~1.5 GB budget per 600 dpi worker).
     static let pageWorkerConcurrency: Int = {
-        let cpuBound = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
-        let memBound = max(1, Int(ProcessInfo.processInfo.physicalMemory / (3 * 1024 * 1024 * 1024)))
+        let cpuBound = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+        let memBound = max(2, Int(ProcessInfo.processInfo.physicalMemory / (1_536 * 1024 * 1024)))
         return max(1, min(cpuBound, memBound))
     }()
 
@@ -317,6 +317,21 @@ public final class VisionProPipeline: @unchecked Sendable {
             }
         }
 
+        // In 3-way auto color mode, classify on a fast 720px DCT thumbnail:
+        // color pages keep zero-reencode RGB passthrough, while gray/B&W pages fall through to processSinglePage
+        // for 1-channel DeviceGray JPEG or lossless 1-bit /FlateDecode encoding.
+        if (scanParameters?.colorMode ?? .color24) == .autoColor {
+            let classifyOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 720,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            let classifyImg = src.flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, classifyOpts as CFDictionary) } ?? uncachedImage
+            if Self.classifyPageColorMode(classifyImg) != .color24 {
+                return nil
+            }
+        }
+
         var boxes: [RecognizedTextBox] = []
         if options.enableVisionOCR {
             let fastOCRThumbOpts: [CFString: Any] = [
@@ -378,15 +393,17 @@ public final class VisionProPipeline: @unchecked Sendable {
         let targetDPI = scanParameters?.dpi
         let requestedColorMode = scanParameters?.colorMode ?? .color24
         let adjustments = options.adjustments
-        // Final color mode can differ from the capture mode (color capture -> gray/B&W output for dropout).
-        let finalColorMode = options.outputColorMode ?? requestedColorMode
+        // Final color mode can differ from the capture mode (color capture -> gray/B&W output for dropout or autoColor).
+        let configuredFinalMode = options.outputColorMode ?? requestedColorMode
+        let ispColorMode: ScanColorMode = (requestedColorMode == .autoColor) ? .color24 : requestedColorMode
+        let adjustmentColorMode: ScanColorMode = (configuredFinalMode == .autoColor) ? .color24 : configuredFinalMode
         let pageDPI = rawPage.dpi
         var rawCG: CGImage? = rawPage.cgImage
         var workingImage = rawPage.cgImage
 
         // Stage 0: Chebyshev Chromatic Background Segmentation + Cast-Shadow Plateau Crop
         // Runs before blank-page detection so feeder backing borders never skew page statistics.
-        let effectivePlatenBG = rawPage.platenBGLevel ?? Self.estimatePerimeterPlatenBG(workingImage)
+        let effectivePlatenBG = Self.resolvePlatenBG(for: workingImage, hardwareHint: rawPage.platenBGLevel)
         var firstCropRect: CGRect?
         if shouldAutoCrop, let rect = Self.paperSheetCropRect(workingImage, dpi: pageDPI, platenBG: effectivePlatenBG),
            let cropped = workingImage.cropping(to: rect) {
@@ -466,7 +483,7 @@ public final class VisionProPipeline: @unchecked Sendable {
                 workingImage,
                 dpi: pageDPI,
                 toneProfile: options.macToneProfile,
-                colorMode: requestedColorMode,
+                colorMode: ispColorMode,
                 unsharpIntensity: options.macUnsharpIntensity,
                 extraBleedSuppression: options.bleedThroughSuppression ? options.bleedThroughStrength : 0.0,
                 whiteBorderPx: scaledBorderPx
@@ -485,11 +502,11 @@ public final class VisionProPipeline: @unchecked Sendable {
             workingImage = Self.applyFinishingAdjustments(
                 workingImage,
                 adjustments: adjustments,
-                finalColorMode: finalColorMode,
+                finalColorMode: adjustmentColorMode,
                 dpi: pageDPI
             )
         }
-        if (finalColorMode == .grayscale8 || finalColorMode == .mono1), !Self.isGrayImage(workingImage) {
+        if (configuredFinalMode == .grayscale8 || configuredFinalMode == .mono1), !Self.isGrayImage(workingImage) {
             workingImage = Self.convertToGray(workingImage)
         }
 
@@ -528,8 +545,21 @@ public final class VisionProPipeline: @unchecked Sendable {
             recognizedBoxes = recognizeText(image: workingImage, languages: options.ocrLanguages)
         }
 
+        // Stage 4b: Resolve 3-way automatic per-page color mode (`color24` / `grayscale8` / `mono1`)
+        // after ISP and OCR so color banners stay RGB, shaded diagrams/photos become 8-bit DeviceGray,
+        // and pure black-on-white text pages become crisp lossless 1-bit `/FlateDecode`.
+        let effectiveFinalColorMode: ScanColorMode = {
+            if configuredFinalMode == .autoColor {
+                return Self.classifyPageColorMode(workingImage)
+            }
+            return configuredFinalMode
+        }()
+        if effectiveFinalColorMode == .grayscale8 && !Self.isGrayImage(workingImage) {
+            workingImage = Self.convertToGray(workingImage)
+        }
+
         // Stage 5: Lanczos-5 resampling to requested target DPI (e.g. 600 -> 1200 dpi) on continuous-tone data
-        // BEFORE binarization so 1200 dpi B&W strokes stay crisp 0/255 without gray Lanczos ringing.
+        // BEFORE binarization so B&W strokes stay crisp 0/255 without gray Lanczos ringing.
         var finalDPI = max(DS785WConstants.minResolution, pageDPI)
         if let targetDPI, targetDPI >= DS785WConstants.minResolution, targetDPI != finalDPI {
             let scale = Double(targetDPI) / Double(finalDPI)
@@ -538,10 +568,10 @@ public final class VisionProPipeline: @unchecked Sendable {
         }
 
         // Stage 6: Sauvola-Pietikainen O(N) Adaptive Binarization + true 1-bit packing for lossless `/FlateDecode` PDF
-        if finalColorMode == .mono1 && workingImage.bitsPerComponent > 1 {
+        if effectiveFinalColorMode == .mono1 && workingImage.bitsPerComponent > 1 {
             let thresh = Double(scanParameters?.threshold ?? 128) / 255.0
             let binary8 = applyCleanBinarization(workingImage, threshold: thresh, dpi: finalDPI)
-            workingImage = Self.packOneBitMonochrome(binary8)
+            workingImage = (routing.format == .jpegFolder) ? binary8 : Self.packOneBitMonochrome(binary8)
         }
 
         // Stage 7: Pre-encode output JPEG in parallel inside worker (1-bit mono stays lossless `/FlateDecode`, never JPEG).
@@ -1786,6 +1816,31 @@ public final class VisionProPipeline: @unchecked Sendable {
         ctx.interpolationQuality = .low
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: sw, height: sh))
 
+        // Estimate interior 75th-percentile paper luma so gamma-1.8 (`UG18`) gray platens (~155..185) are
+        // recognized whenever the interior sheet is clearly bright paper (>= 215).
+        var interiorYs: [UInt8] = []
+        let ix0 = sw / 4, ix1 = (sw * 3) / 4
+        let iy0 = sh / 5, iy1 = (sh * 4) / 5
+        let iStep = max(2, sw / 24)
+        var iy = iy0
+        while iy < iy1 {
+            let rowBase = iy * sw
+            var ix = ix0
+            while ix < ix1 {
+                let off = (rowBase + ix) * 4
+                let y = UInt8(clamping: (77 * Int(rgba[off]) + 150 * Int(rgba[off + 1]) + 29 * Int(rgba[off + 2]) + 128) >> 8)
+                interiorYs.append(y)
+                ix += iStep
+            }
+            iy += iStep
+        }
+        let interiorP75: Int = {
+            guard !interiorYs.isEmpty else { return 0 }
+            interiorYs.sort()
+            return Int(interiorYs[(interiorYs.count * 3) / 4])
+        }()
+        let maxPlatenLuma = (interiorP75 >= 215) ? min(188, interiorP75 - 30) : 160
+
         var rs: [UInt8] = []
         var gs: [UInt8] = []
         var bs: [UInt8] = []
@@ -1802,9 +1857,9 @@ public final class VisionProPipeline: @unchecked Sendable {
             // Ignore pure digital `0xFF` lengthPadding rows
             if luma >= 252 && abs(Int(r) - Int(b)) <= 2 { return }
             totalPerimeter += 1
-            // DS-785W gray/dark ADF platen lies in luma `50..160` with low chroma saturation
+            // DS-785W gray/dark ADF platen lies in luma `50..160` (linear) or up to `188` under gamma 1.8 (`UG18`)
             let chroma = max(Int(r), max(Int(g), Int(b))) - min(Int(r), min(Int(g), Int(b)))
-            if luma >= 50 && luma <= 160 && chroma <= 28 {
+            if luma >= 50 && Int(luma) <= maxPlatenLuma && chroma <= 28 {
                 rs.append(r)
                 gs.append(g)
                 bs.append(b)
@@ -1843,6 +1898,18 @@ public final class VisionProPipeline: @unchecked Sendable {
             mono: ys[mid],
             monoWidth: tol
         )
+    }
+
+    /// Reconciles hardware `BGLF`/`BGLB` calibration hints (measured in linear `UG10`) with the actual image perimeter:
+    /// if the perimeter shows a clean platen border shifted by gamma (`UG18`/`UG22`, delta > 24 luma), prefer the empirical level.
+    public static func resolvePlatenBG(for image: CGImage, hardwareHint: PlatenBGLevel?) -> PlatenBGLevel? {
+        if let empirical = estimatePerimeterPlatenBG(image) {
+            if let hint = hardwareHint {
+                return abs(Int(empirical.lumaCenter) - Int(hint.lumaCenter)) > 24 ? empirical : hint
+            }
+            return empirical
+        }
+        return hardwareHint
     }
 
     /// Multi-scale Chebyshev chromatic segmentation & cast-shadow plateau auto-cropper:
@@ -1886,7 +1953,7 @@ public final class VisionProPipeline: @unchecked Sendable {
         ctx.interpolationQuality = .low
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: sw, height: sh))
 
-        let resolvedBG = platenBG ?? estimatePerimeterPlatenBG(image)
+        let resolvedBG = resolvePlatenBG(for: image, hardwareHint: platenBG)
         let isGraySource = isGrayImage(image)
         var luma = [UInt8](repeating: 0, count: sw * sh)
         // `nonPlaten[i]` is 255 when pixel `i` is definitely NOT ADF platen (bright paper, colored paper, or dark ink!), 0 when platen
@@ -1911,6 +1978,9 @@ public final class VisionProPipeline: @unchecked Sendable {
 
         let xGuard = max(1, sw / 60)
 
+        let brightCut: UInt8 = resolvedBG.map { UInt8(clamping: max(168, min(204, Int($0.lumaUpperBound) + 12))) } ?? 168
+        let coloredPaperMinP85 = max(135, Int(resolvedBG?.lumaCenter ?? 108) + 26)
+
         @inline(__always)
         func isSegmentPaper(lumaSeg: inout [UInt8], nonPlatenCount: Int, totalCount: Int, requiredPct: Int) -> Bool {
             guard !lumaSeg.isEmpty, totalCount > 0 else { return false }
@@ -1919,11 +1989,11 @@ public final class VisionProPipeline: @unchecked Sendable {
             let p10 = lumaSeg[max(0, min(n - 1, n / 10))]
             let pBright = lumaSeg[max(0, min(n - 1, (n * (100 - requiredPct)) / 100))]
             let p85 = lumaSeg[max(0, min(n - 1, (n * 85) / 100))]
-            if pBright >= 168 || (p10 < 70 && (Int(p85) - Int(p10)) >= 80) {
+            if pBright >= brightCut || (p10 < 70 && (Int(p85) - Int(p10)) >= 80) {
                 return true
             }
             // Calibrated `PlatenBGLevel` path: catches colored/tinted/recycled paper whose RGB clearly differs from platen
-            if resolvedBG != nil && nonPlatenCount * 100 >= totalCount * max(55, requiredPct + 20) && p85 >= 135 {
+            if resolvedBG != nil && nonPlatenCount * 100 >= totalCount * max(55, requiredPct + 20) && Int(p85) >= coloredPaperMinP85 {
                 return true
             }
             return false
@@ -2371,6 +2441,225 @@ public final class VisionProPipeline: @unchecked Sendable {
         return (medianAngle, boxes)
     }
 
+    /// Classifies a scanned page into `.color24` (color banners/charts/stamps), `.grayscale8` (shaded boxes/diagrams/B&W photos),
+    /// or `.mono1` (pure black text/line art on white paper) on a 720px area-averaged proxy (<2 ms/page).
+    public static func classifyPageColorMode(_ image: CGImage) -> ScanColorMode {
+        if image.bitsPerComponent == 1 { return .mono1 }
+        let isAlreadyMonochrome = (image.colorSpace?.model == .monochrome)
+
+        let tw = min(720, max(64, image.width))
+        let th = max(64, Int((Double(tw) * Double(image.height) / Double(max(1, image.width))).rounded()))
+        var rgba = [UInt8](repeating: 255, count: tw * th * 4)
+        let rendered = rgba.withUnsafeMutableBytes { ptr -> Bool in
+            guard let ctx = CGContext(
+                data: ptr.baseAddress,
+                width: tw,
+                height: th,
+                bitsPerComponent: 8,
+                bytesPerRow: tw * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) else { return false }
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: tw, height: th))
+            return true
+        }
+        guard rendered else { return .color24 }
+
+        let mx = max(2, tw / 40)
+        let my = max(2, th / 40)
+        let iw = max(1, tw - 2 * mx)
+        let ih = max(1, th - 2 * my)
+        let interiorPixels = iw * ih
+
+        var luma = [UInt8](repeating: 255, count: tw * th)
+        var hist = [Int](repeating: 0, count: 256)
+        var colorCount = 0
+        var vividCount = 0
+
+        let gridCols = max(1, (iw + 15) / 16)
+        let gridRows = max(1, (ih + 15) / 16)
+        var cellColorHits = isAlreadyMonochrome ? [] : [Int](repeating: 0, count: gridCols * gridRows)
+        var cellPixelCounts = isAlreadyMonochrome ? [] : [Int](repeating: 0, count: gridCols * gridRows)
+
+        for y in 0..<th {
+            let rowOff = y * tw
+            let inY = (y >= my && y < th - my)
+            let gr = inY ? (y - my) / 16 : 0
+            for x in 0..<tw {
+                let idx = (rowOff + x) * 4
+                let r = Int(rgba[idx])
+                let g = Int(rgba[idx + 1])
+                let b = Int(rgba[idx + 2])
+                let yy = (77 * r + 150 * g + 29 * b + 128) >> 8
+                let u = UInt8(clamping: yy)
+                luma[rowOff + x] = u
+
+                if inY && x >= mx && x < tw - mx {
+                    hist[Int(u)] += 1
+                    if !isAlreadyMonochrome {
+                        let cellIdx = gr * gridCols + ((x - mx) / 16)
+                        cellPixelCounts[cellIdx] += 1
+                        if yy >= 25 && yy <= 246 {
+                            let c = max(r, max(g, b)) - min(r, min(g, b))
+                            if c >= 26 {
+                                colorCount += 1
+                                cellColorHits[cellIdx] += 1
+                                if c >= 40 {
+                                    vividCount += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !isAlreadyMonochrome {
+            let colorRatio = Double(colorCount) / Double(interiorPixels)
+            let vividRatio = Double(vividCount) / Double(interiorPixels)
+            var hasColorCluster = false
+            for idx in 0..<cellColorHits.count {
+                let area = cellPixelCounts[idx]
+                if area >= 64 && cellColorHits[idx] * 100 >= area * 22 {
+                    hasColorCluster = true
+                    break
+                }
+            }
+            if vividRatio >= 0.0004 || colorRatio >= 0.0020 || hasColorCluster {
+                return .color24
+            }
+        }
+
+        // Paper background tone `p85` + local illumination floor `paperFloorP20` across 64x64 tiles
+        var acc = 0
+        var p85 = 255
+        let target85 = interiorPixels * 85 / 100
+        for v in 0..<256 {
+            acc += hist[v]
+            if acc >= target85 { p85 = v; break }
+        }
+
+        var paperTileP90s: [Int] = []
+        var tileHist = [Int](repeating: 0, count: 256)
+        var ty = my
+        while ty + 32 <= th - my {
+            let tyEnd = min(th - my, ty + 64)
+            var tx = mx
+            while tx + 32 <= tw - mx {
+                let txEnd = min(tw - mx, tx + 64)
+                for k in 0..<256 { tileHist[k] = 0 }
+                var tCount = 0
+                for y in ty..<tyEnd {
+                    let rowOff = y * tw
+                    for x in tx..<txEnd {
+                        tileHist[Int(luma[rowOff + x])] += 1
+                        tCount += 1
+                    }
+                }
+                var tAcc = 0
+                var tP90 = 255
+                let tTarget = tCount * 90 / 100
+                for v in 0..<256 {
+                    tAcc += tileHist[v]
+                    if tAcc >= tTarget { tP90 = v; break }
+                }
+                if tP90 >= 225 {
+                    paperTileP90s.append(tP90)
+                }
+                tx += 64
+            }
+            ty += 64
+        }
+        paperTileP90s.sort()
+        let paperFloorP20 = paperTileP90s.count >= 4 ? paperTileP90s[paperTileP90s.count / 5] : p85
+        let grayCeil = max(175, min(p85 - 4, paperFloorP20 - 3))
+
+        // 1. Flat interior mid-gray pixels (catches shaded textbook callouts/Gantt boxes/watermarks/smooth photos
+        //    while excluding 2-4px optical/guided-filter halos adjacent to dark black ink strokes `< 100`)
+        var flatMidGray = 0
+        let yStart = max(4, my)
+        let yEnd = min(th - 4, th - my)
+        let xStart = max(4, mx)
+        let xEnd = min(tw - 4, tw - mx)
+        if yStart < yEnd && xStart < xEnd {
+            for y in yStart..<yEnd {
+                let rPrev = (y - 1) * tw
+                let rCurr = y * tw
+                let rNext = (y + 1) * tw
+                for x in xStart..<xEnd {
+                    let c = Int(luma[rCurr + x])
+                    guard c >= 115 && c <= grayCeil else { continue }
+                    let v0 = Int(luma[rPrev + x - 1]), v1 = Int(luma[rPrev + x]), v2 = Int(luma[rPrev + x + 1])
+                    let v3 = Int(luma[rCurr + x - 1]),                             v5 = Int(luma[rCurr + x + 1])
+                    let v6 = Int(luma[rNext + x - 1]), v7 = Int(luma[rNext + x]), v8 = Int(luma[rNext + x + 1])
+                    let lo = min(c, min(min(v0, v1), min(v2, v3)), min(min(v5, v6), min(v7, v8)))
+                    let hi = max(c, max(max(v0, v1), max(v2, v3)), max(max(v5, v6), max(v7, v8)))
+                    guard hi - lo <= 12 else { continue }
+                    var nearDarkStroke = false
+                    outer9: for dy in -4...4 {
+                        let row9 = (y + dy) * tw
+                        for dx in -4...4 {
+                            if Int(luma[row9 + x + dx]) < 100 {
+                                nearDarkStroke = true
+                                break outer9
+                            }
+                        }
+                    }
+                    if !nearDarkStroke {
+                        flatMidGray += 1
+                    }
+                }
+            }
+        }
+
+        // 2. High-texture grayscale photo blocks (8x8 blocks with no white paper and not solid black text)
+        var photoMidBlocks = 0
+        var totalBlocks = 0
+        let photoCeil = grayCeil - 10
+        var by = my
+        while by + 8 <= th - my {
+            var bx = mx
+            while bx + 8 <= tw - mx {
+                var bMax = 0
+                var bSum = 0
+                for y in by..<(by + 8) {
+                    let rowOff = y * tw
+                    for x in bx..<(bx + 8) {
+                        let v = Int(luma[rowOff + x])
+                        if v > bMax { bMax = v }
+                        bSum += v
+                    }
+                }
+                totalBlocks += 1
+                if bMax <= photoCeil && (bSum >> 6) >= 55 {
+                    photoMidBlocks += 1
+                }
+                bx += 8
+            }
+            by += 8
+        }
+
+        let flatGrayRatio = Double(flatMidGray) / Double(interiorPixels)
+        let photoBlockRatio = Double(photoMidBlocks) / Double(max(1, totalBlocks))
+        if flatGrayRatio >= 0.0018 || photoBlockRatio >= 0.0040 {
+            return .grayscale8
+        }
+        return .mono1
+    }
+
+    /// Maps nominal JPEG quality (0.0...1.0, IJG/libjpeg convention where 0.85 ≈ standard high quality)
+    /// onto Apple ImageIO's non-linear `kCGImageDestinationLossyCompressionQuality` scale so `0.85` produces
+    /// `DQT ≈ [5, 5, ...]` instead of `DQT = [1, 1, 1, ...]` (`libjpeg Q=99` 2x file bloat).
+    public static func calibratedImageIOJPEGQuality(_ nominalQuality: Double) -> Double {
+        let q = max(0.1, min(1.0, nominalQuality))
+        if q >= 0.995 { return 1.0 }
+        if q <= 0.50 { return max(0.15, q * 0.50) }
+        if q <= 0.85 { return 0.25 + (q - 0.50) * (0.29 / 0.35) }
+        if q <= 0.95 { return 0.54 + (q - 0.85) * (0.20 / 0.10) }
+        return min(0.98, 0.74 + (q - 0.95) * (0.24 / 0.045))
+    }
+
     private static func encodeJPEGData(_ image: CGImage, dpi: Int, quality: Double, keepJFIF: Bool = false) -> Data? {
         let mutableData = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(
@@ -2384,7 +2673,7 @@ public final class VisionProPipeline: @unchecked Sendable {
         let props: [CFString: Any] = [
             kCGImagePropertyDPIWidth: dpi,
             kCGImagePropertyDPIHeight: dpi,
-            kCGImageDestinationLossyCompressionQuality: max(0.1, min(1.0, quality))
+            kCGImageDestinationLossyCompressionQuality: Self.calibratedImageIOJPEGQuality(quality)
         ]
         CGImageDestinationAddImage(dest, image, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
@@ -2468,7 +2757,7 @@ public final class VisionProPipeline: @unchecked Sendable {
                     kCGImagePropertyDPIHeight: p.dpi
                 ]
                 if !isPNG {
-                    props[kCGImageDestinationLossyCompressionQuality] = pdfJPEGQuality
+                    props[kCGImageDestinationLossyCompressionQuality] = Self.calibratedImageIOJPEGQuality(pdfJPEGQuality)
                 }
                 CGImageDestinationAddImage(dest, p.cgImage, props as CFDictionary)
                 if CGImageDestinationFinalize(dest) {

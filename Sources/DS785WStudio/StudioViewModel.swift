@@ -142,8 +142,18 @@ public final class StudioViewModel: ObservableObject {
 
     /// Effective output color mode for previews and option availability.
     public var outputColorMode: ScanColorMode {
-        let mode = workingPreset.scanParameters.colorMode
-        return mode == .autoColor ? .color24 : mode
+        workingPreset.scanParameters.colorMode
+    }
+
+    public func setColorMode(_ mode: ScanColorMode) {
+        workingPreset.scanParameters.colorMode = mode
+        if (mode == .color24 || mode == .autoColor), var a = workingPreset.postProcessing.adjustments, a.hasChannelMix {
+            a.dropout = .none
+            a.colorEnhance = .none
+            workingPreset.postProcessing.adjustments = a
+        }
+        persistWorkingPresetSilently()
+        refreshPreview()
     }
 
     /// Changes one or more options; individual edits switch the document type to "직접 설정".
@@ -160,10 +170,10 @@ public final class StudioViewModel: ObservableObject {
         guard type != .custom else { return }
         var a = adjustments.applying(type)
         // Dropout needs gray/B&W output: switch color to gray for the form preset
-        if type == .form, outputColorMode == .color24 {
+        if type == .form, (outputColorMode == .color24 || outputColorMode == .autoColor) {
             workingPreset.scanParameters.colorMode = .grayscale8
         }
-        if a.hasChannelMix, outputColorMode == .color24 {
+        if a.hasChannelMix, (outputColorMode == .color24 || outputColorMode == .autoColor) {
             a.dropout = .none
             a.colorEnhance = .none
         }
@@ -180,7 +190,7 @@ public final class StudioViewModel: ObservableObject {
         }
     }
 
-    /// Restores the active scan mode's recommended sensible image options (`300 고속` -> 원본, `1200 고급` -> 텍스트).
+    /// Restores the active scan mode's recommended sensible image options (`300 고속` -> 원본, `600 고급` -> 텍스트).
     public func resetImageOptionsToSensibleDefault() {
         let mode = workingPreset.scanParameters.pipelineMode
         workingPreset.postProcessing.adjustments = ImageAdjustments.defaults(for: mode)
@@ -239,9 +249,6 @@ public final class StudioViewModel: ObservableObject {
 
     public func persistWorkingPresetSilently() {
         workingPreset.outputRule.format = .searchablePDF
-        if workingPreset.scanParameters.pipelineMode == .scannerHardware {
-            workingPreset.scanParameters.skipBlankPagesHardware = workingPreset.postProcessing.skipBlankPagesSoftware
-        }
         if let idx = config.presets.firstIndex(where: { $0.id == selectedPresetID }) {
             config.presets[idx] = workingPreset
         }
@@ -357,12 +364,8 @@ public final class StudioViewModel: ObservableObject {
     }
 
     public func syncWatcherState() {
-        guard config.resolvedConnectionMode != .usb else {
-            controller.stopPaperLoadedWatcher()
-            return
-        }
         let cleanIP = HybridDiscovery.sanitizeHost(config.preferredScannerIP)
-        if config.autoScanWhenPaperLoaded || !cleanIP.isEmpty {
+        if config.autoScanWhenPaperLoaded || (config.resolvedConnectionMode != .usb && !cleanIP.isEmpty) {
             controller.startPaperLoadedWatcher(
                 hostOverride: cleanIP.isEmpty ? nil : cleanIP,
                 intervalSeconds: config.paperWatchIntervalSeconds,
@@ -546,6 +549,12 @@ public final class StudioViewModel: ObservableObject {
         }
     }
 
+    public static let supportedPowerOffMinutes: [Int] = [0, 30, 60, 120, 240, 480, 720]
+
+    private static func snapPowerOffMinutes(_ raw: Int) -> Int {
+        supportedPowerOffMinutes.min(by: { abs($0 - raw) < abs($1 - raw) }) ?? 60
+    }
+
     public func refreshHardwareHealth() {
         statusLine = "기기 정보 읽는 중…"
         Task {
@@ -554,14 +563,14 @@ public final class StudioViewModel: ObservableObject {
                 self.healthSnapshot = snap
                 self.connectionSummary = target.displayName
                 self.isPaperLoaded = snap.documentLoaded
-                self.topFront = snap.topCorrectionFront
-                self.topBack = snap.topCorrectionBack
-                self.driveFront = snap.driveCorrectionFront
-                self.driveBack = snap.driveCorrectionBack
-                self.sleepMinutes = snap.powerSaveMinutes
-                self.powerOffMinutes = snap.powerOffMinutes
-                self.directPowerOn = snap.directPowerOn != 0
-                self.glassSensitivity = snap.sensorGlassDirtSensitivity
+                self.topFront = max(-30, min(30, snap.topCorrectionFront))
+                self.topBack = max(-30, min(30, snap.topCorrectionBack))
+                self.driveFront = max(-40, min(40, snap.driveCorrectionFront))
+                self.driveBack = 0
+                self.sleepMinutes = max(1, min(120, snap.powerSaveMinutes))
+                self.powerOffMinutes = Self.snapPowerOffMinutes(snap.powerOffMinutes)
+                self.directPowerOn = false
+                self.glassSensitivity = max(0, min(2, snap.sensorGlassDirtSensitivity))
                 self.statusLine = "총 \(snap.totalScans)매 스캔됨"
             } catch {
                 self.statusLine = error.localizedDescription
@@ -698,20 +707,26 @@ public final class StudioViewModel: ObservableObject {
 
     public func applyDeviceSettings() {
         let overrideTarget = explicitTargetOverride()
+        let clampedSleep = max(1, min(120, sleepMinutes))
+        let snappedPowerOff = Self.snapPowerOffMinutes(powerOffMinutes)
+        let clampedDrive = max(-40, min(40, driveFront))
+        sleepMinutes = clampedSleep
+        powerOffMinutes = snappedPowerOff
+        driveFront = clampedDrive
         Task {
             do {
                 try await controller.applyMechanicalOffsets(
-                    topFront: topFront,
-                    topBack: topBack,
-                    driveFront: driveFront,
-                    driveBack: driveBack,
+                    topFront: max(-30, min(30, topFront)),
+                    topBack: max(-30, min(30, topBack)),
+                    driveFront: clampedDrive,
+                    driveBack: 0,
                     target: overrideTarget
                 )
                 try await controller.applyPowerSettings(
-                    sleepMinutes: sleepMinutes,
-                    powerOffMinutes: powerOffMinutes,
-                    directPowerOn: directPowerOn,
-                    glassSensitivity: glassSensitivity,
+                    sleepMinutes: clampedSleep,
+                    powerOffMinutes: snappedPowerOff,
+                    directPowerOn: false,
+                    glassSensitivity: max(0, min(2, glassSensitivity)),
                     target: overrideTarget
                 )
                 statusLine = "기기 설정 저장됨"
@@ -774,11 +789,22 @@ public final class StudioViewModel: ObservableObject {
     public func writeCustomRegister() {
         guard let intVal = Int(customRegisterValueInput) else { return }
         let key = customRegisterKey
+        let access = ESCI2RegisterGuide.info(for: key)?.access
+        if access == .readOnly {
+            inspectedRegisterSummary = "읽기 전용 레지스터입니다."
+            return
+        }
+        if access == .scanSetting {
+            workingPreset.scanParameters.rawOverrides[key] = intVal
+            persistWorkingPresetSilently()
+            inspectedRegisterSummary = "스캔 설정에 저장됨: \(key) = \(intVal) (다음 스캔부터 적용)"
+            return
+        }
         let overrideTarget = explicitTargetOverride()
         Task {
             do {
                 try await controller.writeRegister(key: key, intValue: intVal, maintenance: true, target: overrideTarget)
-                inspectedRegisterSummary = "적용됨: \(key) = \(intVal)"
+                inspectedRegisterSummary = "기기에 저장됨: \(key) = \(intVal)"
             } catch {
                 inspectedRegisterSummary = error.localizedDescription
             }

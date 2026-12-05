@@ -79,6 +79,14 @@ public enum ESCI2WireCodec {
         }
     }
 
+    /// Encodes integers using ESC/I-2's canonical wire convention: `d%03u` for `0...999` and `i%07d` / `i-%06d` otherwise.
+    public static func encodeNumber(_ v: Int) -> Data {
+        if v >= 0 && v <= 999 {
+            return encodeDecimal(v)
+        }
+        return encodeInt(v)
+    }
+
     public static func encodeHex(_ v: Int) -> Data {
         let clamped = max(0, min(0x0FFF_FFFF, v))
         return Data(String(format: "x%07X", clamped).utf8)
@@ -235,6 +243,7 @@ public enum ESCI2WireCodec {
                     pageEnd = (w, h)
                     idx += 3
                 } else {
+                    pageEnd = (0, 0)
                     idx += 1
                 }
             case "#lft":
@@ -710,30 +719,25 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
 public final class NativeESCI2Session {
     public static let supportedRegisterKeys: [String] = ESCI2RegisterGuide.sortedKeys(
         Array(Set(ESCI2Key.curatedCatalog.map(\.key) + [
-            ESCI2Key.functionalUnitType, ESCI2Key.xResolution, ESCI2Key.yResolution,
+            ESCI2Key.xResolution, ESCI2Key.yResolution,
             ESCI2Key.colorFormat, ESCI2Key.imageFormat, ESCI2Key.jpegQuality,
-            ESCI2Key.gammaMode, ESCI2Key.colorMatrixMode, ESCI2Key.skipImageEnhancement,
+            ESCI2Key.gammaMode, ESCI2Key.colorMatrixMode,
+            ESCI2Key.duplex, ESCI2Key.paperEndDetection,
             ESCI2Key.autoCropping, ESCI2Key.autoCroppingInscribed, ESCI2Key.overScan,
-            ESCI2Key.overScanForCropping, ESCI2Key.skewCorrection, ESCI2Key.paperEndDetection,
-            ESCI2Key.duplex, ESCI2Key.pagesToBeScanned, ESCI2Key.brightness, ESCI2Key.contrast,
-            ESCI2Key.threshold, ESCI2Key.backgroundRemoval, ESCI2Key.sharpnessFilterLevel,
-            ESCI2Key.detectBlankPageEnabled, ESCI2Key.detectBlankPageLevel,
-            ESCI2Key.detectColorTypeEnabled, ESCI2Key.doubleFeedDetection,
-            ESCI2Key.adfPaperProtection, ESCI2Key.quietMode, ESCI2Key.laminatedPaperMode,
+            ESCI2Key.skewCorrection, ESCI2Key.doubleFeedDetection,
+            ESCI2Key.adfPaperProtection, ESCI2Key.laminatedPaperMode, ESCI2Key.eDocumentMode,
+            ESCI2Key.pagesToBeScanned,
+            ESCI2Key.documentTopCorrectionFront, ESCI2Key.documentTopCorrectionBack,
+            ESCI2Key.documentDriveCorrectionFront,
             ESCI2Key.documentFeederBGLevelFront, ESCI2Key.documentFeederBGLevelBack,
-            ESCI2Key.productName, ESCI2Key.productVersion, ESCI2Key.serialNumber,
+            ESCI2Key.powerSaveTime, ESCI2Key.powerOffTime,
+            ESCI2Key.sensorGlassDirtSensitivity, ESCI2Key.sensorGlassStatus,
             ESCI2Key.documentLoaded, ESCI2Key.errorStatus, ESCI2Key.errorCode,
-            ESCI2Key.sensorGlassStatus, ESCI2Key.sensorGlassDirtSensitivity,
+            ESCI2Key.productName, ESCI2Key.productVersion, ESCI2Key.serialNumber,
             ESCI2Key.scanCounter, ESCI2Key.simplexScanCounter, ESCI2Key.duplexScanCounter,
-            ESCI2Key.pickupRollerCounter, ESCI2Key.pickupRollerLifeLimit,
-            ESCI2Key.retardRollerCounter, ESCI2Key.retardRollerLifeLimit,
-            ESCI2Key.separationPadCounter, ESCI2Key.separationPadLifeLimit,
             ESCI2Key.rollerKitCounter, ESCI2Key.rollerKitLifeLimit,
             ESCI2Key.paperJamCounter, ESCI2Key.ultraSonicDoubleFeedCounter,
-            ESCI2Key.paperProtectionCounter, ESCI2Key.powerSaveTime, ESCI2Key.powerOffTime,
-            ESCI2Key.directPowerOn, ESCI2Key.documentTopCorrectionFront,
-            ESCI2Key.documentTopCorrectionBack, ESCI2Key.documentDriveCorrectionFront,
-            ESCI2Key.documentDriveCorrectionBack
+            ESCI2Key.paperProtectionCounter
         ]))
     )
 
@@ -752,12 +756,14 @@ public final class NativeESCI2Session {
     private var serialNumber: String = "-"
     private var baseXDPI: Int = 600
     private var baseYDPI: Int = 600
-    private var maxADFSizeInches = CGSize(width: 8.55, height: 15.0)
-    private var maxLongADFSizeInches = CGSize(width: 8.55, height: 101.6)
+    private var maxADFSizeInches = CGSize(width: 8.50, height: 15.50)
+    private var maxLongADFSizeInches = CGSize(width: 8.50, height: 240.0)
+    private var maxImagePixels: (width: Int, height: Int) = (65_535, 65_535)
     private var isTwoPassDuplex = false
     private var maxBufferSize: Int = 262_144
 
     private var adfCaps = Set<String>()
+    private var adfSensorDPIs = IndexSet()
     private var supportedXDPIs = IndexSet([300, 600])
     private var supportedYDPIs = IndexSet([300, 600])
     private var supportedColorFormats = IndexSet([
@@ -771,12 +777,19 @@ public final class NativeESCI2Session {
         ESCI2GammaMode.gamma18.rawValue,
         ESCI2GammaMode.gamma22.rawValue
     ])
-    private var supportedQuietModes = IndexSet([0, 1, 2])
-    private var supportsSkipEnhancement = true
-    private var supportsBlankPage = true
-    private var supportsColorMatrixUnit = true
+    private var supportedQuietModes = IndexSet()
+    private var supportsSkipEnhancement = false
+    private var supportsBlankPage = false
+    private var supportsColorMatrixUnit = false
     private var supportsDoubleFeedRange = false
     private var supportsLaminated = false
+    private var supportsPaperProtection = false
+    private var supportsEDocumentMode = false
+    private var supportsCropMargin = false
+    private var cropMarginRange: ClosedRange<Int> = -20...20
+    private var supportsBrightness = false
+    private var supportsContrast = false
+    private var supportsThreshold = false
 
     private var frontPlatenBG: PlatenBGLevel?
     private var backPlatenBG: PlatenBGLevel?
@@ -788,6 +801,15 @@ public final class NativeESCI2Session {
     private var sensorGlassStatus = 0
     private var maintenanceInfo: [String: Int] = [:]
     private var maintenanceResults: [String: Int] = [:]
+    private var maintCapaParsed = false
+    private var maintPowerSaveRange: ClosedRange<Int> = 1...120
+    private var maintPowerOffValues: IndexSet = IndexSet([0, 30, 60, 120, 240, 480, 720])
+    private var maintSupportsDirectPowerOn = false
+    private var maintSupportsMagBack = false
+    private var maintTopFrontRange: ClosedRange<Int>?
+    private var maintTopBackRange: ClosedRange<Int>?
+    private var maintMagFrontRange: ClosedRange<Int>?
+    private var maintMagBackRange: ClosedRange<Int>?
 
     // Pending custom register overrides set via writeValue(_:forKey:)
     private var registerValues: [String: Int] = [:]
@@ -829,6 +851,7 @@ public final class NativeESCI2Session {
         try xport.open()
         self.transport = xport
         self.isOpen = true
+        self.maxBufferSize = xport.isNetworkTransport ? 262_144 : 1_048_576
 
         do {
             if capture {
@@ -851,8 +874,11 @@ public final class NativeESCI2Session {
             if let (_, capaData) = try? runCommand("CAPA") {
                 parseCapa(capaData)
             }
-            if let (_, statData) = try? runCommand("STAT") {
-                parseStat(statData)
+            if let (statHdr, statData) = try? runCommand("STAT") {
+                parseStat(statData, header: statHdr)
+            }
+            if let (_, resaData) = try? runCommand("RESA") {
+                parseInitialResa(resaData)
             }
         } catch {
             close()
@@ -924,7 +950,13 @@ public final class NativeESCI2Session {
 
             if let nrd = hdr.notReady {
                 if nrd == "BUSY" || nrd == "WUP " {
-                    Thread.sleep(forTimeInterval: 0.10)
+                    let delay: TimeInterval = {
+                        if command == "IMG " && nrd == "BUSY" {
+                            return xport.isNetworkTransport ? 0.008 : 0.0015
+                        }
+                        return 0.10
+                    }()
+                    Thread.sleep(forTimeInterval: delay)
                     continue
                 }
                 if nrd == "RSVD" {
@@ -953,6 +985,10 @@ public final class NativeESCI2Session {
                 if let v = args.first?.intValue, v > 0 { baseYDPI = v }
             case "#DSZ":
                 if let v = args.first?.intValue, v >= 4096 { maxBufferSize = min(v, 1_048_576) }
+            case "#IMX":
+                if args.count >= 2, let w = args[0].intValue, let h = args[1].intValue, w >= 64, h >= 64 {
+                    maxImagePixels = (w, h)
+                }
             case "#ADF":
                 var i = 0
                 while i < args.count {
@@ -962,6 +998,31 @@ public final class NativeESCI2Session {
                         if i + 1 < args.count {
                             isTwoPassDuplex = (args[i + 1].fourCCValue == "2SCN")
                             i += 2
+                        } else { i += 1 }
+                    case "RESO":
+                        if i + 1 < args.count, let v = args[i + 1].intValue, v > 0 {
+                            baseXDPI = v
+                            baseYDPI = v
+                            i += 2
+                        } else { i += 1 }
+                    case "AREA":
+                        if i + 2 < args.count, let w = args[i + 1].intValue, let h = args[i + 2].intValue {
+                            let iw = Double(w) / 100.0
+                            let ih = Double(h) / 100.0
+                            if iw > 1.0 && ih > 1.0 {
+                                maxADFSizeInches = CGSize(width: iw, height: ih)
+                                maxLongADFSizeInches = CGSize(width: min(maxLongADFSizeInches.width, iw), height: max(maxLongADFSizeInches.height, ih))
+                            }
+                            i += 3
+                        } else { i += 1 }
+                    case "AMAX":
+                        if i + 2 < args.count, let w = args[i + 1].intValue, let h = args[i + 2].intValue {
+                            let iw = Double(w) / 100.0
+                            let ih = Double(h) / 100.0
+                            if iw > 1.0 && ih > 1.0 {
+                                maxLongADFSizeInches = CGSize(width: iw, height: ih)
+                            }
+                            i += 3
                         } else { i += 1 }
                     case "MAX ":
                         if i + 2 < args.count, let w = args[i + 1].intValue, let h = args[i + 2].intValue {
@@ -992,11 +1053,44 @@ public final class NativeESCI2Session {
         }
     }
 
+    private func parseInitialResa(_ data: Data) {
+        guard transport?.isNetworkTransport == true else { return }
+        for (key, args) in ESCI2WireCodec.parseSections(data) {
+            if key == "#BSZ", let v = args.first?.intValue, v >= 4096 {
+                maxBufferSize = min(v, 1_048_576)
+            }
+        }
+    }
+
     private func parseCapa(_ data: Data) {
+        adfCaps.removeAll()
+        adfSensorDPIs.removeAll()
+        supportedQuietModes.removeAll()
+        supportsSkipEnhancement = false
+        supportsBlankPage = false
+        supportsColorMatrixUnit = false
+        supportsDoubleFeedRange = false
+        supportsLaminated = false
+        supportsPaperProtection = false
+        supportsEDocumentMode = false
+        supportsCropMargin = false
+        supportsBrightness = false
+        supportsContrast = false
+        supportsThreshold = false
+
         for (key, args) in ESCI2WireCodec.parseSections(data) {
             switch key {
             case "#ADF":
-                adfCaps = Set(args.compactMap(\.fourCCValue))
+                if args.first?.fourCCValue == "RSMS" {
+                    let parsed = parseIntCapability(Array(args.dropFirst()))
+                    if !parsed.isEmpty { adfSensorDPIs = parsed }
+                } else {
+                    for tok in args {
+                        if let s = tok.fourCCValue, s != "LIST", s != "RSMS" {
+                            adfCaps.insert(s)
+                        }
+                    }
+                }
             case "#RSM":
                 let parsed = parseIntCapability(args)
                 if !parsed.isEmpty { supportedXDPIs = parsed }
@@ -1044,6 +1138,22 @@ public final class NativeESCI2Session {
                 supportsDoubleFeedRange = !args.isEmpty
             case "#LAM":
                 supportsLaminated = args.contains(.fourCC("ON  "))
+            case "#APL":
+                supportsPaperProtection = args.contains(.fourCC("ESP "))
+            case "#eDC":
+                supportsEDocumentMode = args.contains(.fourCC("ON  "))
+            case "#CRP":
+                supportsCropMargin = true
+                if args.count >= 3, args[0].fourCCValue == "RANG",
+                   let lo = args[1].intValue, let hi = args[2].intValue, lo <= hi {
+                    cropMarginRange = lo...hi
+                }
+            case "#BRT":
+                supportsBrightness = !args.isEmpty
+            case "#CTR":
+                supportsContrast = !args.isEmpty
+            case "#THR":
+                supportsThreshold = !args.isEmpty
             default:
                 break
             }
@@ -1071,7 +1181,7 @@ public final class NativeESCI2Session {
         return set
     }
 
-    private func parseStat(_ data: Data) {
+    private func parseStat(_ data: Data, header: ESCI2ReplyHeader? = nil) {
         var adfErr: String?
         errorCode = 0
         for (key, args) in ESCI2WireCodec.parseSections(data) {
@@ -1093,6 +1203,10 @@ public final class NativeESCI2Session {
             default:
                 break
             }
+        }
+        if adfErr == nil, let hdrErr = header?.errorCode,
+           (header?.errorUnit == nil || header?.errorUnit == "ADF ") {
+            adfErr = hdrErr
         }
         documentLoaded = (adfErr != "PE  ")
         errorStatus = adfErr.map { Int(ESCI2WireCodec.mapWireErrorCode($0)) } ?? 0
@@ -1128,6 +1242,56 @@ public final class NativeESCI2Session {
                 default:
                     i += 1
                 }
+            }
+        }
+    }
+
+    private func parseMaintenanceCapa(_ data: Data) {
+        let sections = ESCI2WireCodec.parseSections(data)
+        guard !sections.isEmpty else { return }
+        maintCapaParsed = true
+        maintSupportsDirectPowerOn = false
+        maintSupportsMagBack = false
+        maintTopFrontRange = nil
+        maintTopBackRange = nil
+        maintMagFrontRange = nil
+        maintMagBackRange = nil
+
+        for (key, args) in sections {
+            switch key {
+            case "#ADF":
+                var i = 0
+                while i < args.count {
+                    guard let sub = args[i].fourCCValue else { i += 1; continue }
+                    if i + 2 < args.count, let lo = args[i + 1].intValue, let hi = args[i + 2].intValue, lo <= hi {
+                        switch sub {
+                        case "TOPF": maintTopFrontRange = lo...hi
+                        case "TOPB": maintTopBackRange = lo...hi
+                        case "MAGF": maintMagFrontRange = lo...hi
+                        case "MAGB":
+                            maintSupportsMagBack = true
+                            maintMagBackRange = lo...hi
+                        default: break
+                        }
+                        i += 3
+                    } else {
+                        i += 1
+                    }
+                }
+            case "#SAV":
+                let parsed = parseIntCapability(args)
+                if let lo = parsed.first, let hi = parsed.last, lo <= hi {
+                    maintPowerSaveRange = lo...hi
+                }
+            case "#POF":
+                let parsed = parseIntCapability(args)
+                if !parsed.isEmpty {
+                    maintPowerOffValues = parsed
+                }
+            case "#DPO":
+                maintSupportsDirectPowerOn = !args.isEmpty
+            default:
+                break
             }
         }
     }
@@ -1174,19 +1338,22 @@ public final class NativeESCI2Session {
         try enterMode(1)
 
         // Pre-check ADF paper / cover status
-        if let (_, statData) = try? runCommand("STAT") {
-            parseStat(statData)
+        if let (statHdr, statData) = try? runCommand("STAT") {
+            parseStat(statData, header: statHdr)
             if errorStatus == 302 { throw DS785WBridgeError.scannerOpenFailed(code: 302) }
             if errorStatus == 303 || errorStatus == 305 {
                 throw DS785WBridgeError.scannerOpenFailed(code: Int32(errorStatus))
             }
         }
 
+        let overrides = params.rawOverrides
         let targetDPI = max(DS785WConstants.minResolution, min(DS785WConstants.maxUpscaledResolution, params.dpi))
         let maxHwX = min(supportedXDPIs.last ?? DS785WConstants.maxSensorOpticalDPI, DS785WConstants.maxSensorOpticalDPI)
         let maxHwY = min(supportedYDPIs.last ?? DS785WConstants.maxSensorOpticalDPI, DS785WConstants.maxSensorOpticalDPI)
-        let hwXDPI = ESCI2Session.resolveHardwareDPI(min(targetDPI, maxHwX), available: supportedXDPIs) ?? min(targetDPI, 600)
-        let hwYDPI = ESCI2Session.resolveHardwareDPI(min(targetDPI, maxHwY), available: supportedYDPIs) ?? min(targetDPI, 600)
+        let desiredXDPI = overrides[ESCI2Key.xResolution].map { max(DS785WConstants.minResolution, min($0, maxHwX)) } ?? min(targetDPI, maxHwX)
+        let desiredYDPI = overrides[ESCI2Key.yResolution].map { max(DS785WConstants.minResolution, min($0, maxHwY)) } ?? min(targetDPI, maxHwY)
+        let hwXDPI = ESCI2Session.resolveHardwareDPI(desiredXDPI, available: supportedXDPIs) ?? min(desiredXDPI, 600)
+        let hwYDPI = ESCI2Session.resolveHardwareDPI(desiredYDPI, available: supportedYDPIs) ?? min(desiredYDPI, 600)
 
         let isMacDirect = (params.pipelineMode == .macDirectISP)
         let colorCode = ESCI2Session.resolveColorFormatCode(for: params, supported: supportedColorFormats)
@@ -1202,18 +1369,31 @@ public final class NativeESCI2Session {
         }()
         let imgFmtFourCC = (desiredImgFmt == 1) ? "JPG " : "RAW "
 
+        let effectiveDuplex = overrides[ESCI2Key.duplex].map { $0 != 0 } ?? params.duplex
+        let effectiveAutoCrop = overrides[ESCI2Key.autoCropping].map { $0 != 0 } ?? params.autoCrop
+        let effectiveOverScan = overrides[ESCI2Key.overScan].map { $0 != 0 } ?? params.overScan
+        let effectiveSkew = overrides[ESCI2Key.skewCorrection].map { $0 != 0 } ?? (!isMacDirect && params.hardwareSkewCorrection)
+        let effectiveDoubleFeed: DoubleFeedPolicy = {
+            if let ov = overrides[ESCI2Key.doubleFeedDetection] {
+                return (ov == 0) ? .off : (ov >= 2 ? .highSensitivity : .standard)
+            }
+            return params.doubleFeedPolicy
+        }()
+        let effectiveLaminated = overrides[ESCI2Key.laminatedPaperMode].map { $0 != 0 } ?? params.laminatedPaperMode
+
         // Build PARA entries in exact ESC/I-2 priority order, chunked to <= 1024 bytes on parameter boundaries
         var entries: [Data] = []
+        var hwCropApplied = false
 
         // 1. #ADF + sub-options
         var adfEntry = ESCI2WireCodec.encodeFourCC("#ADF")
-        if params.duplex && (adfCaps.isEmpty || adfCaps.contains("DPLX")) {
+        if effectiveDuplex && (adfCaps.isEmpty || adfCaps.contains("DPLX")) {
             adfEntry.append(ESCI2WireCodec.encodeFourCC("DPLX"))
         }
         if adfCaps.isEmpty || adfCaps.contains("PEDT") {
             adfEntry.append(ESCI2WireCodec.encodeFourCC("PEDT"))
         }
-        switch params.doubleFeedPolicy {
+        switch effectiveDoubleFeed {
         case .off:
             if adfCaps.contains("DFL0") { adfEntry.append(ESCI2WireCodec.encodeFourCC("DFL0")) }
         case .standard, .rangedZone:
@@ -1222,53 +1402,57 @@ public final class NativeESCI2Session {
             if adfCaps.contains("DFL2") { adfEntry.append(ESCI2WireCodec.encodeFourCC("DFL2")) }
             else if adfCaps.contains("DFL1") { adfEntry.append(ESCI2WireCodec.encodeFourCC("DFL1")) }
         }
-        if params.autoCrop {
-            // Hardware auto-crop is only available at <=300 dpi on DS-785W
-            let hwCropOK = hwXDPI <= 300 && (adfCaps.isEmpty || adfCaps.contains("CRP ") || adfCaps.contains("CRPI"))
+        let dpiSupportsADFCrop = adfSensorDPIs.isEmpty ? (hwXDPI <= 600) : adfSensorDPIs.contains(hwXDPI)
+        if effectiveAutoCrop {
+            // Honor hardware auto-crop at any sensor-supported resolution (300 & 600 dpi on DS-785W)
+            let hwCropOK = dpiSupportsADFCrop && (adfCaps.isEmpty || adfCaps.contains("CRP ") || adfCaps.contains("CRPI"))
             if hwCropOK && !isMacDirect {
                 if params.inscribedAutoCrop && adfCaps.contains("CRPI") {
                     adfEntry.append(ESCI2WireCodec.encodeFourCC("CRPI"))
                 } else {
                     adfEntry.append(ESCI2WireCodec.encodeFourCC("CRP "))
                 }
+                hwCropApplied = true
             } else if hwCropOK && isMacDirect {
                 adfEntry.append(ESCI2WireCodec.encodeFourCC("CRP "))
+                hwCropApplied = true
             } else {
-                if adfCaps.isEmpty || adfCaps.contains("OVTN") {
+                if adfCaps.contains("OVTN") {
                     adfEntry.append(ESCI2WireCodec.encodeFourCC("OVTN"))
-                } else if adfCaps.contains("OVSN") {
+                } else if adfCaps.isEmpty || adfCaps.contains("OVSN") {
                     adfEntry.append(ESCI2WireCodec.encodeFourCC("OVSN"))
                 }
             }
-        } else if params.overScan && adfCaps.contains("OVSN") {
+        } else if effectiveOverScan && adfCaps.contains("OVSN") {
             adfEntry.append(ESCI2WireCodec.encodeFourCC("OVSN"))
         }
-        if !isMacDirect && params.hardwareSkewCorrection && hwXDPI <= 300 && (adfCaps.isEmpty || adfCaps.contains("SKEW")) {
+        if effectiveSkew && dpiSupportsADFCrop && (adfCaps.isEmpty || adfCaps.contains("SKEW")) {
             adfEntry.append(ESCI2WireCodec.encodeFourCC("SKEW"))
         }
         entries.append(adfEntry)
 
         // 2-5. Resolution, Color, Format
-        entries.append(ESCI2WireCodec.encodeFourCC("#RSM") + ESCI2WireCodec.encodeInt(hwXDPI))
-        entries.append(ESCI2WireCodec.encodeFourCC("#RSS") + ESCI2WireCodec.encodeInt(hwYDPI))
+        entries.append(ESCI2WireCodec.encodeFourCC("#RSM") + ESCI2WireCodec.encodeNumber(hwXDPI))
+        entries.append(ESCI2WireCodec.encodeFourCC("#RSS") + ESCI2WireCodec.encodeNumber(hwYDPI))
         entries.append(ESCI2WireCodec.encodeFourCC("#COL") + ESCI2WireCodec.encodeFourCC(colorFourCC))
         entries.append(ESCI2WireCodec.encodeFourCC("#FMT") + ESCI2WireCodec.encodeFourCC(imgFmtFourCC))
 
         if desiredImgFmt == 1 && !isOneBit {
-            let q: Int = isMacDirect
+            let baseQ: Int = isMacDirect
                 ? (targetDPI > hwXDPI ? max(98, min(100, params.jpegQuality)) : max(96, min(98, params.jpegQuality)))
                 : max(1, min(100, params.jpegQuality))
+            let q = overrides[ESCI2Key.jpegQuality].map { max(1, min(100, $0)) } ?? baseQ
             entries.append(ESCI2WireCodec.encodeFourCC("#JPG") + ESCI2WireCodec.encodeDecimal(q))
         }
-        if isOneBit {
+        if isOneBit && supportsThreshold {
             entries.append(ESCI2WireCodec.encodeFourCC("#THR") + ESCI2WireCodec.encodeDecimal(max(0, min(255, params.threshold))))
         }
         if !isMacDirect {
-            if params.contrast != 0 {
-                entries.append(ESCI2WireCodec.encodeFourCC("#CTR") + ESCI2WireCodec.encodeInt(params.contrast))
+            if params.contrast != 0 && supportsContrast {
+                entries.append(ESCI2WireCodec.encodeFourCC("#CTR") + ESCI2WireCodec.encodeNumber(params.contrast))
             }
-            if params.brightness != 0 {
-                entries.append(ESCI2WireCodec.encodeFourCC("#BRT") + ESCI2WireCodec.encodeInt(params.brightness))
+            if params.brightness != 0 && supportsBrightness {
+                entries.append(ESCI2WireCodec.encodeFourCC("#BRT") + ESCI2WireCodec.encodeNumber(params.brightness))
             }
         }
         if supportsBlankPage {
@@ -1282,56 +1466,78 @@ public final class NativeESCI2Session {
             let skip = isMacDirect || params.skipHardwareEnhancement
             entries.append(ESCI2WireCodec.encodeFourCC("#SIE") + ESCI2WireCodec.encodeFourCC(skip ? "ON  " : "OFF "))
         }
-        // Gamma mode: perceptual sRGB gamma 2.2 (fallback 1.8) and factory-calibrated sRGB color matrix
-        // for both modes so 8-bit captures never suffer from linear-gamma darkening or desaturated CIS RGB.
+        // Gamma mode: perceptual sRGB gamma 2.2 (fallback 1.8 on DS-785W) and factory-calibrated sRGB unit color matrix
+        // so 8-bit captures never suffer from linear-gamma darkening or desaturated CIS RGB.
         let gammaOrder: [ESCI2GammaMode] = [.gamma22, .gamma18, .linear10]
-        if let gm = gammaOrder.first(where: { supportedGammaModes.contains($0.rawValue) }) {
+        let chosenGamma: ESCI2GammaMode? = {
+            if let ov = overrides[ESCI2Key.gammaMode], supportedGammaModes.contains(ov),
+               let explicit = ESCI2GammaMode(rawValue: ov) {
+                return explicit
+            }
+            return gammaOrder.first(where: { supportedGammaModes.contains($0.rawValue) })
+        }()
+        if let gm = chosenGamma {
             let gmTag = (gm == .linear10) ? "UG10" : (gm == .gamma18 ? "UG18" : "UG22")
             entries.append(ESCI2WireCodec.encodeFourCC("#GMM") + ESCI2WireCodec.encodeFourCC(gmTag))
+        }
+        if supportsColorMatrixUnit {
+            entries.append(ESCI2WireCodec.encodeFourCC("#CMX") + ESCI2WireCodec.encodeFourCC("UNIT"))
+        }
+        if supportsCropMargin && hwCropApplied {
+            let desiredMargin = (!isMacDirect && params.inscribedAutoCrop) ? -3 : 0
+            let clampedMargin = max(cropMarginRange.lowerBound, min(cropMarginRange.upperBound, desiredMargin))
+            entries.append(ESCI2WireCodec.encodeFourCC("#CRP") + ESCI2WireCodec.encodeNumber(clampedMargin))
         }
         if let qCode = ESCI2Session.resolveQuietModeCode(enabled: params.quietMode, supported: supportedQuietModes) {
             let qTag = (qCode == 2) ? "ON  " : (qCode == 1 ? "OFF " : "PREF")
             entries.append(ESCI2WireCodec.encodeFourCC("#QIT") + ESCI2WireCodec.encodeFourCC(qTag))
         }
-        if params.doubleFeedPolicy == .rangedZone && supportsDoubleFeedRange,
+        if effectiveDoubleFeed == .rangedZone && supportsDoubleFeedRange,
            let offMm = params.doubleFeedRangeOffsetMm, let lenMm = params.doubleFeedRangeLengthMm {
             var dfa = ESCI2WireCodec.encodeFourCC("#DFA")
-            dfa.append(ESCI2WireCodec.encodeInt(Int((offMm / 25.4 * 100.0).rounded())))
-            dfa.append(ESCI2WireCodec.encodeInt(Int((lenMm / 25.4 * 100.0).rounded())))
+            dfa.append(ESCI2WireCodec.encodeNumber(Int((offMm / 25.4 * 100.0).rounded())))
+            dfa.append(ESCI2WireCodec.encodeNumber(Int((lenMm / 25.4 * 100.0).rounded())))
             entries.append(dfa)
         }
-        if supportsLaminated && params.laminatedPaperMode {
+        if supportsLaminated && effectiveLaminated {
             entries.append(ESCI2WireCodec.encodeFourCC("#LAM") + ESCI2WireCodec.encodeFourCC("ON  "))
         }
+        if supportsEDocumentMode, let edcVal = overrides[ESCI2Key.eDocumentMode] {
+            entries.append(ESCI2WireCodec.encodeFourCC("#eDC") + ESCI2WireCodec.encodeFourCC(edcVal != 0 ? "ON  " : "OFF "))
+        }
+        if supportsPaperProtection, let aplVal = overrides[ESCI2Key.adfPaperProtection] {
+            entries.append(ESCI2WireCodec.encodeFourCC("#APL") + ESCI2WireCodec.encodeFourCC(aplVal != 0 ? "ESP " : "NONE"))
+        }
 
-        var pageLimit = max(0, params.maxPages)
-        if params.duplex && pageLimit > 0 && (pageLimit & 1) == 1 {
+        var pageLimit = max(0, overrides[ESCI2Key.pagesToBeScanned] ?? params.maxPages)
+        if effectiveDuplex && pageLimit > 0 && (pageLimit & 1) == 1 {
             pageLimit += 1 // ESC/I-2 duplex #PAG counts surfaces
         }
         entries.append(ESCI2WireCodec.encodeFourCC("#PAG") + ESCI2WireCodec.encodeDecimal(pageLimit))
 
-        // Scan area in pixels at (hwXDPI, hwYDPI)
+        // Scan area in pixels at (hwXDPI, hwYDPI), strictly bounded by `#ADF AREA` / `#ADF AMAX` and `#IMX`.
         var areaW = Int((params.pageWidthMm / 25.4) * Double(hwXDPI))
         var areaH = Int((params.pageHeightMm / 25.4) * Double(hwYDPI))
-        if params.autoCrop {
-            let wIn = min(8.55, Double(maxADFSizeInches.width))
-            let hIn = min(15.0, Double(maxADFSizeInches.height))
+        if effectiveAutoCrop {
+            let wIn = min(8.50, Double(maxADFSizeInches.width))
+            let hIn = min(15.5, Double(maxADFSizeInches.height))
             areaW = max(areaW, Int((wIn * Double(hwXDPI)).rounded(.down)))
             areaH = max(areaH, Int((hIn * Double(hwYDPI)).rounded(.down)))
         }
-        let maxPxW = max(64, Int((Double(maxLongADFSizeInches.width) * Double(hwXDPI)).rounded(.down)))
-        let maxPxH = max(64, Int((Double(maxLongADFSizeInches.height) * Double(hwYDPI)).rounded(.down)))
+        let maxWidthInches = min(Double(maxADFSizeInches.width), Double(maxLongADFSizeInches.width))
+        let maxPxW = max(64, min(maxImagePixels.width, Int((maxWidthInches * Double(hwXDPI)).rounded(.down))))
+        let maxPxH = max(64, min(maxImagePixels.height, Int((Double(maxLongADFSizeInches.height) * Double(hwYDPI)).rounded(.down))))
         areaW = max(64, min(areaW, maxPxW))
         areaH = max(64, min(areaH, maxPxH))
 
         var acq = ESCI2WireCodec.encodeFourCC("#ACQ")
-        acq.append(ESCI2WireCodec.encodeInt(0))
-        acq.append(ESCI2WireCodec.encodeInt(0))
-        acq.append(ESCI2WireCodec.encodeInt(areaW))
-        acq.append(ESCI2WireCodec.encodeInt(areaH))
+        acq.append(ESCI2WireCodec.encodeNumber(0))
+        acq.append(ESCI2WireCodec.encodeNumber(0))
+        acq.append(ESCI2WireCodec.encodeNumber(areaW))
+        acq.append(ESCI2WireCodec.encodeNumber(areaH))
         entries.append(acq)
 
-        entries.append(ESCI2WireCodec.encodeFourCC("#BSZ") + ESCI2WireCodec.encodeInt(maxBufferSize))
+        entries.append(ESCI2WireCodec.encodeFourCC("#BSZ") + ESCI2WireCodec.encodeNumber(maxBufferSize))
 
         // Send PARA in <= 1024-byte chunks
         var chunk = Data()
@@ -1421,17 +1627,9 @@ public final class NativeESCI2Session {
         while keepLooping {
             let (hdr, block) = try runCommand("IMG ")
 
-            if let errC = hdr.errorCode {
-                if pageStartCount > 0 && errC == "PE  " {
-                    break // Normal end-of-batch paper empty
-                }
-                throw DS785WBridgeError.scannerOpenFailed(code: ESCI2WireCodec.mapWireErrorCode(errC))
-            }
             if hdr.attention == "CAN " {
                 break
             }
-
-            keepLooping = (hdr.leftCount == nil || hdr.leftCount != 0) && !hdr.suspended
             if hdr.doubleFeed {
                 anyDoubleFeed = true
             }
@@ -1474,9 +1672,10 @@ public final class NativeESCI2Session {
                 if let flags = hdr.docFlags, flags.contains("BLNK") { acc.isBlank = true }
                 if hdr.doubleFeed { acc.isDoubleFeed = true }
 
-                // Patch SOF0 height=0 on hardware-streamed PEDT/CRP JPEGs so ImageIO decodes cleanly.
-                if effectiveImgFmt == 1 && acc.height > 0 {
-                    Self.patchZeroSOF0Height(in: &acc.data, width: acc.width, height: acc.height)
+                // Normalize hardware-streamed PEDT/CRP JPEGs (extract & strip trailing DNL 0xFFDC,
+                // patch SOF0 height=0, and populate width/height from SOF0 when bare `#pen` had no dims).
+                if effectiveImgFmt == 1 {
+                    Self.normalizeHardwareJPEG(in: &acc.data, width: &acc.width, height: &acc.height)
                 }
 
                 if !acc.isBlank {
@@ -1507,8 +1706,18 @@ public final class NativeESCI2Session {
                 }
             }
 
+            if let errC = hdr.errorCode {
+                if pageStartCount > 0 && errC == "PE  " {
+                    break // Normal end-of-batch paper empty (after any final block/#pen was emitted)
+                }
+                throw DS785WBridgeError.scannerOpenFailed(code: ESCI2WireCodec.mapWireErrorCode(errC))
+            }
+
+            keepLooping = (!active.isEmpty || hdr.leftCount == nil || hdr.leftCount != 0) && !hdr.suspended
+
             if keepLooping && block.isEmpty && hdr.pageEnd == nil {
-                Thread.sleep(forTimeInterval: 0.10)
+                let pollSleep: TimeInterval = (transport?.isNetworkTransport == true) ? 0.008 : 0.0015
+                Thread.sleep(forTimeInterval: pollSleep)
             }
         }
 
@@ -1519,7 +1728,65 @@ public final class NativeESCI2Session {
         return completedPages
     }
 
-    /// Patches JPEG `SOF0` (`0xFF 0xC0`) height ONLY when the scanner streamed `height == 0` (waiting for `#pen`).
+    /// Extracts and removes any trailing JPEG `DNL` (`0xFF 0xDC 0x00 0x04 HH LL`) before `EOI` (`0xFF 0xD9`),
+    /// patches `SOF0` (`0xFF 0xC0`) zero height/width, and reads back `SOF0` dimensions when `#pen` omitted them.
+    static func normalizeHardwareJPEG(in jpeg: inout Data, width: inout Int, height: inout Int) {
+        guard jpeg.count > 20, jpeg[0] == 0xFF, jpeg[1] == 0xD8 else { return }
+
+        // 1. Scan the tail (last ~4096 bytes) for `0xFF 0xDC 0x00 0x04 HH LL` followed by `0xFF 0xD9`.
+        var dnlHeight = 0
+        let tailStart = max(2, jpeg.count - 4096)
+        if jpeg.count >= 8 {
+            var i = tailStart
+            while i + 8 <= jpeg.count {
+                if jpeg[i] == 0xFF && jpeg[i + 1] == 0xDC && jpeg[i + 2] == 0x00 && jpeg[i + 3] == 0x04 {
+                    let h = (Int(jpeg[i + 4]) << 8) | Int(jpeg[i + 5])
+                    var eoiIdx = i + 6
+                    while eoiIdx + 1 < jpeg.count && jpeg[eoiIdx] == 0xFF && jpeg[eoiIdx + 1] == 0xFF {
+                        eoiIdx += 1
+                    }
+                    if eoiIdx + 1 < jpeg.count && jpeg[eoiIdx] == 0xFF && jpeg[eoiIdx + 1] == 0xD9 {
+                        if h > 0 { dnlHeight = h }
+                        jpeg.removeSubrange(i..<(i + 6))
+                        break
+                    }
+                }
+                i += 1
+            }
+        }
+
+        if dnlHeight > 0 {
+            height = dnlHeight
+        }
+
+        // 2. Patch zero SOF0 dimensions and read back non-zero SOF0 dimensions if caller lacks them.
+        patchZeroSOF0Height(in: &jpeg, width: width, height: height)
+
+        var p = 2
+        let limit = min(jpeg.count - 9, 8192)
+        while p < limit {
+            if jpeg[p] != 0xFF { p += 1; continue }
+            while p < limit && jpeg[p] == 0xFF { p += 1 }
+            guard p < limit else { return }
+            let marker = jpeg[p]
+            p += 1
+            if marker == 0xD9 || marker == 0xDA { return }
+            if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8) { continue }
+            guard p + 2 <= jpeg.count else { return }
+            let segLen = (Int(jpeg[p]) << 8) | Int(jpeg[p + 1])
+            if marker == 0xC0 && segLen >= 8 && p + 7 < jpeg.count {
+                let sofH = (Int(jpeg[p + 3]) << 8) | Int(jpeg[p + 4])
+                let sofW = (Int(jpeg[p + 5]) << 8) | Int(jpeg[p + 6])
+                if sofH > 0 { height = sofH }
+                if sofW > 0 { width = sofW }
+                return
+            }
+            if segLen < 2 { return }
+            p += segLen
+        }
+    }
+
+    /// Patches JPEG `SOF0` (`0xFF 0xC0`) height ONLY when the scanner streamed `height == 0` (waiting for `#pen` / `DNL`).
     static func patchZeroSOF0Height(in jpeg: inout Data, width: Int, height: Int) {
         guard height > 0, height <= 65535, jpeg.count > 20, jpeg[0] == 0xFF, jpeg[1] == 0xD8 else { return }
         var i = 2
@@ -1554,14 +1821,25 @@ public final class NativeESCI2Session {
 
     // MARK: - Health, Maintenance, Cleaning & Calibration
 
+    public func pollDocumentLoaded() -> Bool {
+        if currentMode != 1 && currentMode != 2 {
+            guard (try? enterMode(2)) != nil else { return documentLoaded }
+        }
+        if let (statHdr, statData) = try? runCommand("STAT") {
+            parseStat(statData, header: statHdr)
+        }
+        return documentLoaded
+    }
+
     public func readHealthSnapshot() -> ScannerHealthSnapshot {
         let prevMode = currentMode
         if (try? enterMode(prevMode == 1 ? 1 : 2)) != nil {
             if let (_, info) = try? runCommand("INFO") { parseInfo(info) }
-            if let (_, stat) = try? runCommand("STAT") { parseStat(stat) }
+            if let (statHdr, stat) = try? runCommand("STAT") { parseStat(stat, header: statHdr) }
         }
         if (try? enterMode(4)) != nil {
             if let (_, mInfo) = try? runCommand("INFO") { parseMaintenanceInfo(mInfo) }
+            if let (_, mCapa) = try? runCommand("CAPA") { parseMaintenanceCapa(mCapa) }
             if let (_, mResa) = try? runCommand("RESA") { parseMaintenanceResults(mResa) }
         }
         if prevMode == 1 || prevMode == 2 {
@@ -1573,9 +1851,8 @@ public final class NativeESCI2Session {
         let fbCount = maintenanceResults["FB:CNT "] ?? 0
         let total = (simplex + duplex) > 0 ? (simplex + duplex) : fbCount
 
-        // Convert wire microns/tenths back to UI step integers (`TOPF`: -val*100 -> -val/100; `MAGF`: tenths)
-        let topF = -(maintenanceResults["TOPF"] ?? 0) / 100
-        let topB = -(maintenanceResults["TOPB"] ?? 0) / 100
+        let topF = decodeTopCorrection(maintenanceResults["TOPF"] ?? 0, range: maintTopFrontRange)
+        let topB = decodeTopCorrection(maintenanceResults["TOPB"] ?? 0, range: maintTopBackRange)
 
         return ScannerHealthSnapshot(
             capturedAt: Date(),
@@ -1661,13 +1938,28 @@ public final class NativeESCI2Session {
         case ESCI2Key.powerOffTime: return NSNumber(value: maintenanceResults["#POF"] ?? 60)
         case ESCI2Key.directPowerOn: return NSNumber(value: maintenanceResults["#DPO"] ?? 0)
         case ESCI2Key.sensorGlassDirtSensitivity: return NSNumber(value: maintenanceResults["#GLS"] ?? 1)
-        case ESCI2Key.documentTopCorrectionFront: return NSNumber(value: -(maintenanceResults["TOPF"] ?? 0) / 100)
-        case ESCI2Key.documentTopCorrectionBack: return NSNumber(value: -(maintenanceResults["TOPB"] ?? 0) / 100)
+        case ESCI2Key.documentTopCorrectionFront: return NSNumber(value: decodeTopCorrection(maintenanceResults["TOPF"] ?? 0, range: maintTopFrontRange))
+        case ESCI2Key.documentTopCorrectionBack: return NSNumber(value: decodeTopCorrection(maintenanceResults["TOPB"] ?? 0, range: maintTopBackRange))
         case ESCI2Key.documentDriveCorrectionFront: return NSNumber(value: maintenanceResults["MAGF"] ?? 0)
         case ESCI2Key.documentDriveCorrectionBack: return NSNumber(value: maintenanceResults["MAGB"] ?? 0)
         default:
             return registerValues[key].map { NSNumber(value: $0) }
         }
+    }
+
+    private func decodeTopCorrection(_ wire: Int, range: ClosedRange<Int>?) -> Int {
+        if let range, range.upperBound <= 120 {
+            return Int((-Double(wire) * 25.4 / 100.0).rounded())
+        }
+        return -wire / 100
+    }
+
+    private func encodeTopCorrection(_ step: Int, range: ClosedRange<Int>?) -> Int {
+        if let range, range.upperBound <= 120 {
+            let mils = Int((-Double(step) * 0.1 / 25.4 * 1000.0).rounded())
+            return max(range.lowerBound, min(range.upperBound, mils))
+        }
+        return -step * 100
     }
 
     public func availableValues(forKey key: String) -> Any? {
@@ -1677,13 +1969,25 @@ public final class NativeESCI2Session {
         case ESCI2Key.colorFormat: return supportedColorFormats
         case ESCI2Key.imageFormat: return supportedImageFormats
         case ESCI2Key.gammaMode: return supportedGammaModes
-        case ESCI2Key.quietMode: return supportedQuietModes
+        case ESCI2Key.quietMode: return supportedQuietModes.isEmpty ? nil : supportedQuietModes
         case ESCI2Key.jpegQuality: return IndexSet(integersIn: 1...100)
-        case ESCI2Key.threshold: return IndexSet(integersIn: 0...255)
-        case ESCI2Key.powerSaveTime: return IndexSet(integersIn: 1...240)
-        case ESCI2Key.powerOffTime: return IndexSet(integersIn: 0...480)
+        case ESCI2Key.duplex, ESCI2Key.paperEndDetection, ESCI2Key.autoCropping, ESCI2Key.overScan, ESCI2Key.skewCorrection:
+            return IndexSet([0, 1])
+        case ESCI2Key.doubleFeedDetection:
+            return (adfCaps.contains("DFL0") || adfCaps.contains("DFL1")) ? IndexSet([0, 1]) : nil
+        case ESCI2Key.laminatedPaperMode:
+            return supportsLaminated ? IndexSet([0, 1]) : nil
+        case ESCI2Key.eDocumentMode:
+            return supportsEDocumentMode ? IndexSet([0, 1]) : nil
+        case ESCI2Key.adfPaperProtection:
+            return supportsPaperProtection ? IndexSet([0, 1]) : nil
+        case ESCI2Key.pagesToBeScanned:
+            return IndexSet(integersIn: 0...999)
+        case ESCI2Key.threshold: return supportsThreshold ? IndexSet(integersIn: 0...255) : nil
+        case ESCI2Key.powerSaveTime: return IndexSet(integersIn: maintPowerSaveRange)
+        case ESCI2Key.powerOffTime: return maintPowerOffValues
         case ESCI2Key.sensorGlassDirtSensitivity: return IndexSet([0, 1, 2])
-        case ESCI2Key.directPowerOn: return IndexSet([0, 1])
+        case ESCI2Key.directPowerOn: return maintSupportsDirectPowerOn ? IndexSet([0, 1]) : nil
         default: return nil
         }
     }
@@ -1705,15 +2009,23 @@ public final class NativeESCI2Session {
         registerValues[key] = intVal
         guard commitMaintenance else { return }
 
+        guard (try? enterMode(4)) != nil else { return }
+        if !maintCapaParsed, let (_, mCapa) = try? runCommand("CAPA") {
+            parseMaintenanceCapa(mCapa)
+        }
+
         var payload = Data()
         switch key {
         case ESCI2Key.powerSaveTime:
-            payload = ESCI2WireCodec.encodeFourCC("#SAV") + ESCI2WireCodec.encodeDecimal(intVal)
-            maintenanceResults["#SAV"] = intVal
+            let clamped = max(maintPowerSaveRange.lowerBound, min(maintPowerSaveRange.upperBound, intVal))
+            payload = ESCI2WireCodec.encodeFourCC("#SAV") + ESCI2WireCodec.encodeNumber(clamped)
+            maintenanceResults["#SAV"] = clamped
         case ESCI2Key.powerOffTime:
-            payload = ESCI2WireCodec.encodeFourCC("#POF") + ESCI2WireCodec.encodeDecimal(intVal)
-            maintenanceResults["#POF"] = intVal
+            let resolved = ESCI2Session.resolveSupportedInt(intVal, available: maintPowerOffValues) ?? intVal
+            payload = ESCI2WireCodec.encodeFourCC("#POF") + ESCI2WireCodec.encodeNumber(resolved)
+            maintenanceResults["#POF"] = resolved
         case ESCI2Key.directPowerOn:
+            guard !maintCapaParsed || maintSupportsDirectPowerOn else { return }
             payload = ESCI2WireCodec.encodeFourCC("#DPO") + ESCI2WireCodec.encodeFourCC(intVal != 0 ? "ON  " : "OFF ")
             maintenanceResults["#DPO"] = intVal != 0 ? 1 : 0
         case ESCI2Key.sensorGlassDirtSensitivity:
@@ -1721,29 +2033,33 @@ public final class NativeESCI2Session {
             payload = ESCI2WireCodec.encodeFourCC("#GLS") + ESCI2WireCodec.encodeFourCC(tag)
             maintenanceResults["#GLS"] = intVal
         case ESCI2Key.documentTopCorrectionFront:
-            let wire = -intVal * 100
-            payload = ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("TOPF") + ESCI2WireCodec.encodeInt(wire)
+            let wire = encodeTopCorrection(intVal, range: maintTopFrontRange)
+            payload = ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("TOPF") + ESCI2WireCodec.encodeNumber(wire)
             maintenanceResults["TOPF"] = wire
         case ESCI2Key.documentTopCorrectionBack:
-            let wire = -intVal * 100
-            payload = ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("TOPB") + ESCI2WireCodec.encodeInt(wire)
+            let wire = encodeTopCorrection(intVal, range: maintTopBackRange)
+            payload = ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("TOPB") + ESCI2WireCodec.encodeNumber(wire)
             maintenanceResults["TOPB"] = wire
         case ESCI2Key.documentDriveCorrectionFront:
-            payload = ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("MAGF") + ESCI2WireCodec.encodeInt(intVal)
-            maintenanceResults["MAGF"] = intVal
+            let clamped = maintMagFrontRange.map { max($0.lowerBound, min($0.upperBound, intVal)) } ?? intVal
+            payload = ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("MAGF") + ESCI2WireCodec.encodeNumber(clamped)
+            maintenanceResults["MAGF"] = clamped
         case ESCI2Key.documentDriveCorrectionBack:
-            payload = ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("MAGB") + ESCI2WireCodec.encodeInt(intVal)
-            maintenanceResults["MAGB"] = intVal
+            guard !maintCapaParsed || maintSupportsMagBack else { return }
+            let clamped = maintMagBackRange.map { max($0.lowerBound, min($0.upperBound, intVal)) } ?? intVal
+            payload = ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("MAGB") + ESCI2WireCodec.encodeNumber(clamped)
+            maintenanceResults["MAGB"] = clamped
         default:
             return
         }
 
-        if (try? enterMode(4)) != nil {
-            _ = try? runCommand("PARA", param: payload)
-        }
+        _ = try? runCommand("PARA", param: payload)
     }
 
     public func dumpAllCapabilitiesJSON() -> [String: Any] {
+        if maintenanceResults.isEmpty {
+            _ = readHealthSnapshot()
+        }
         var out: [String: Any] = [:]
         for k in allSupportedKeys() {
             var entry: [String: Any] = [:]

@@ -27,7 +27,7 @@ not affiliated with Seiko Epson Corporation.
 - To install when macOS prompts: **right-click the `.pkg` → Open**, or run in
   Terminal:
   ```sh
-  sudo installer -pkg ~/Downloads/DS-785W-1.1.0.pkg -target /
+  sudo installer -pkg ~/Downloads/DS-785W-1.2.0.pkg -target /
   ```
 - No background daemons, login items, or kernel extensions are installed.
 
@@ -38,15 +38,17 @@ not affiliated with Seiko Epson Corporation.
   TLS/plain fallback), and Wi-Fi AirScan (`eSCL`). Works cleanly even if all
   Epson apps and frameworks are deleted from your Mac.
 - **Two Streamlined Modes with Sensible Defaults:**
-  - **300 dpi 고속 (Fast — Default):** Hardware JPEG Q=90 zero-redecode
-    passthrough with lossless JPEG Huffman optimization (`maxDiff = 0`),
-    automatic blank-page skip, Korean+English Apple Vision OCR searchable PDF,
-    smart document filenames, and automatic Finder reveal.
-  - **1200 dpi 고급 (High Quality):** 600 dpi lossless RAW capture with
-    calibrated sRGB gamma 2.2 + Mac optical ISP (2D Retinex illumination
-    normalization, self-guided denoising, Polesel cubic adaptive sharpening,
-    4-edge sub-pixel deskew, 600 → 1200 dpi Lanczos-5 upscaling, 1-bit lossless
-    `/FlateDecode` monochrome PDF, and Apple Vision Korean/English OCR).
+  - **300 dpi 고속 (Fast — Default):** Hardware JPEG Q=90 with 3-way automatic
+    per-page color separation (Color / Grayscale / 1-bit lossless B&W), lossless
+    JPEG Huffman optimization (`maxDiff = 0`), automatic blank-page skip,
+    Korean+English Apple Vision OCR searchable PDF, smart document filenames,
+    and automatic Finder reveal.
+  - **600 dpi 고급 (High Quality — Optical Max):** True 600 dpi high-quality
+    capture (JPEG Q=98, gamma 1.8, factory sRGB color matrix) + Mac optical ISP (2D Retinex
+    illumination normalization, self-guided denoising, Polesel cubic adaptive
+    sharpening, 4-edge sub-pixel deskew, 3-way automatic Color / Grayscale /
+    1-bit lossless `/FlateDecode` separation, calibrated JPEG quantization, and
+    Apple Vision Korean/English OCR).
 - **Reactive Typography, Full Image Optimization & Live 1:1 Before/After Preview:**
   - Fonts, spacing, column proportions, and the before/after preview scale
     reactively with window size from compact single-column (`400×500`) to wide
@@ -71,7 +73,7 @@ inside `DS-785W Studio.app/Contents/MacOS/ds785w`, and can also be linked into
 your user `PATH` directly from the app menu (**메뉴 → 터미널 도구(ds785w) PATH 등록**).
 
 ```sh
-# Sensible default scan (300 dpi duplex color, blank skip, Korean/English OCR PDF)
+# Sensible default scan (300 dpi duplex, 3-way auto color, blank skip, Korean/English OCR PDF)
 ds785w scan
 
 # Quick mode shortcuts & exact output PDF path
@@ -108,7 +110,7 @@ make test
 # Build release app & CLI
 make build
 
-# Build universal bilingual .pkg installer (outputs build/DS-785W-1.1.0.pkg)
+# Build universal bilingual .pkg installer (outputs build/DS-785W-1.2.0.pkg)
 make pkg
 
 # Install or uninstall locally

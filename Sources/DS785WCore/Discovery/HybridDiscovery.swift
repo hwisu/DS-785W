@@ -81,19 +81,21 @@ public final class ESCLClient: NSObject, URLSessionDelegate {
     }
 
     public func performDriverlessScan(parameters: ScanParameters) async throws -> [ScannedPage] {
+        let capsXML = (try? await fetchCapabilitiesXML()) ?? ""
         let colorModeXML: String = {
             switch parameters.colorMode {
             case .color24, .autoColor: return "RGB24"
             case .grayscale8: return "Grayscale8"
-            case .mono1: return "BlackAndWhite1"
+            case .mono1:
+                return capsXML.localizedCaseInsensitiveContains("BlackAndWhite1") ? "BlackAndWhite1" : "Grayscale8"
             }
         }()
         let targetDPI = max(DS785WConstants.minResolution, min(DS785WConstants.maxUpscaledResolution, parameters.dpi))
         let hwDPI = min(targetDPI, DS785WConstants.maxSensorOpticalDPI)
         let widthUnits = Int((parameters.pageWidthMm / 25.4) * 300.0)
         let heightUnits = Int((parameters.pageHeightMm / 25.4) * 300.0)
-        let isRaw = (parameters.pipelineMode == .macDirectISP || parameters.transferFormat == .rawLossless)
-        let docFormat = isRaw ? "image/tiff" : "image/jpeg"
+        let wantsLossless = (parameters.pipelineMode == .macDirectISP || parameters.transferFormat == .rawLossless)
+        let docFormat = (wantsLossless && capsXML.localizedCaseInsensitiveContains("image/tiff")) ? "image/tiff" : "image/jpeg"
 
         let ticket = """
         <?xml version="1.0" encoding="UTF-8"?>

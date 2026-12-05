@@ -164,7 +164,7 @@ struct ImageOptionsCard: View {
                         .help("높을수록 점·얼룩만 있는 면도 빈 페이지로 보고 건너뜁니다")
                     }
 
-                    if vm.outputColorMode == .mono1 {
+                    if vm.outputColorMode == .mono1 || vm.outputColorMode == .autoColor {
                         HStack(spacing: 6) {
                             PlainSliderRow(
                                 label: "흑백 임계값",

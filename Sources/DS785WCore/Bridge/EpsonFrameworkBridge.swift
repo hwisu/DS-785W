@@ -1037,6 +1037,13 @@ public final class ESCI2Session: NSObject {
         return result
     }
 
+    public func pollDocumentLoaded() -> Bool {
+        if let native = nativeSession { return native.pollDocumentLoaded() }
+        guard let scanner = scannerObj else { return false }
+        _ = ObjCInvoke.int32(scanner, "getStatus")
+        return readInt(forKey: ESCI2Key.documentLoaded) != 0
+    }
+
     public func readHealthSnapshot() -> ScannerHealthSnapshot {
         if let native = nativeSession { return native.readHealthSnapshot() }
         let simplex = readInt(forKey: ESCI2Key.simplexScanCounter)
@@ -1394,11 +1401,9 @@ public final class ESCI2Session: NSObject {
             _ = setValidatedInt(colorFormatCode, forKey: ESCI2Key.colorFormat, exactOnly: true)
         }
 
-        if !isMacDirect && params.colorMode == .autoColor {
-            setValidatedBool(true, forKey: ESCI2Key.detectColorTypeEnabled)
-        } else {
-            setValidatedBool(false, forKey: ESCI2Key.detectColorTypeEnabled)
-        }
+        // Keep hardware auto-color off: DS-785W ASIC only does coarse 2-way RGB/1-bit thresholding
+        // that loses grayscale diagrams. Capturing RGB24 lets Mac classify accurately into Color / Grayscale / 1-bit B&W.
+        setValidatedBool(false, forKey: ESCI2Key.detectColorTypeEnabled)
 
         // Guard `setScanAreaInPixel:` against its three internal assertions:
         // 1) `maxScanSizeInLongLength.width > 0 && height > 0`

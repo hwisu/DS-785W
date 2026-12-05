@@ -248,7 +248,7 @@ public struct MainScannerView: View {
                     Button("터미널 도구(ds785w) PATH 등록") {
                         vm.installCLIToUserPath()
                     }
-                    Button("기본 설정 복원 (고속 300 / 고급 1200)") {
+                    Button("기본 설정 복원 (고속 300 / 고급 600)") {
                         vm.resetPresetsToDefault()
                     }
                     Divider()
@@ -571,23 +571,23 @@ struct ScanInspectorPane: View {
 
             InspectorRow(label: "색상") {
                 Picker("", selection: Binding(
-                    get: {
-                        vm.workingPreset.scanParameters.colorMode == .autoColor
-                            ? .color24
-                            : vm.workingPreset.scanParameters.colorMode
-                    },
-                    set: {
-                        vm.workingPreset.scanParameters.colorMode = $0
-                        vm.persistWorkingPresetSilently()
-                        vm.refreshPreview()
-                    }
+                    get: { vm.workingPreset.scanParameters.colorMode },
+                    set: { vm.setColorMode($0) }
                 )) {
+                    Text("자동").tag(ScanColorMode.autoColor)
                     Text("컬러").tag(ScanColorMode.color24)
                     Text("회색조").tag(ScanColorMode.grayscale8)
                     Text("흑백").tag(ScanColorMode.mono1)
                 }
                 .pickerStyle(.segmented)
                 .controlSize(ui.primaryControlSize)
+            }
+
+            if vm.workingPreset.scanParameters.colorMode == .autoColor {
+                Text("페이지마다 컬러(배너·도표) · 회색조(음영·사진) · 흑백(순수 글자, 무손실) 자동 분리")
+                    .font(.system(size: ui.badgeSize))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Divider()
@@ -697,7 +697,7 @@ struct ScanInspectorPane: View {
     }
 }
 
-// MARK: - Top 2-Mode Selector (`300 dpi 고속` vs `1200 dpi 고급`)
+// MARK: - Top 2-Mode Selector (`300 dpi 고속` vs `600 dpi 고급`)
 
 struct ProfileSwitcherHeader: View {
     @ObservedObject var vm: StudioViewModel
@@ -1071,7 +1071,7 @@ public struct DeviceUtilitySheet: View {
                                 }
                             }
 
-                            InspectorCard(title: "자동 실행 및 본체 버튼") {
+                            InspectorCard(title: "자동 실행") {
                                 InspectorToggleRow(label: "급지대에 용지를 놓으면 자동 스캔", isOn: $vm.config.autoScanWhenPaperLoaded)
 
                                 InspectorRow(label: "자동 프로필") {
@@ -1083,19 +1083,22 @@ public struct DeviceUtilitySheet: View {
                                     .pickerStyle(.menu)
                                 }
 
-                                InspectorToggleRow(label: "본체 Push Scan 버튼 수신", isOn: $vm.config.listenPushScanButtons)
+                                if FileManager.default.fileExists(atPath: DS785WConstants.scannerMonitorAppPath) {
+                                    Divider()
+                                    InspectorToggleRow(label: "본체 Push Scan 버튼 수신", isOn: $vm.config.listenPushScanButtons)
 
-                                InspectorRow(label: "현재 버튼") {
-                                    Picker("", selection: Binding(
-                                        get: { vm.workingPreset.assignedButtonID ?? 0 },
-                                        set: { vm.workingPreset.assignedButtonID = ($0 == 0) ? nil : $0 }
-                                    )) {
-                                        Text("할당 없음").tag(0)
-                                        ForEach(1...30, id: \.self) { n in
-                                            Text("버튼 \(n)").tag(n)
+                                    InspectorRow(label: "현재 버튼") {
+                                        Picker("", selection: Binding(
+                                            get: { vm.workingPreset.assignedButtonID ?? 0 },
+                                            set: { vm.workingPreset.assignedButtonID = ($0 == 0) ? nil : $0 }
+                                        )) {
+                                            Text("할당 없음").tag(0)
+                                            ForEach(1...30, id: \.self) { n in
+                                                Text("버튼 \(n)").tag(n)
+                                            }
                                         }
+                                        .pickerStyle(.menu)
                                     }
-                                    .pickerStyle(.menu)
                                 }
                             }
 
@@ -1104,7 +1107,7 @@ public struct DeviceUtilitySheet: View {
                                 if let s = vm.healthSnapshot {
                                     InfoKeyValueRow(key: "펌웨어 / 일련번호", value: "\(s.firmwareVersion) / \(s.serialNumber)")
                                     InfoKeyValueRow(key: "총 스캔 매수", value: "\(s.totalScans)매 (양면 \(s.duplexScans) · 단면 \(s.simplexScans))")
-                                    if s.rollerKitCount > 0 && s.pickupRollerCount == 0 {
+                                    if s.pickupRollerCount == 0 && s.retardRollerCount == 0 {
                                         InfoKeyValueRow(key: "롤러 어셈블리 키트", value: "\(s.rollerKitCount) / \(s.rollerKitLifeLimit) (\(String(format: "%.1f%%", s.rollerUsageRatio * 100)))")
                                     } else {
                                         InfoKeyValueRow(key: "픽업 롤러", value: "\(s.pickupRollerCount) / \(s.pickupRollerLifeLimit)")
@@ -1140,14 +1143,23 @@ public struct DeviceUtilitySheet: View {
                             InspectorCard(title: "급지 시작 위치·배율 영점 보정") {
                                 StepperRow(label: "전면 상단 오프셋", value: $vm.topFront, range: -30...30)
                                 StepperRow(label: "후면 상단 오프셋", value: $vm.topBack, range: -30...30)
-                                StepperRow(label: "전면 이송 배율", value: $vm.driveFront, range: -30...30)
-                                StepperRow(label: "후면 이송 배율", value: $vm.driveBack, range: -30...30)
+                                StepperRow(label: "모터 이송 배율", value: $vm.driveFront, range: -40...40)
                             }
 
                             InspectorCard(title: "전원 및 오염 센서") {
-                                StepperRow(label: "절전 대기 시간 (분)", value: $vm.sleepMinutes, range: 1...240)
-                                StepperRow(label: "자동 전원 꺼짐 (분)", value: $vm.powerOffMinutes, range: 0...480, step: 15)
-                                InspectorToggleRow(label: "전원 연결 시 자동 켜짐", isOn: $vm.directPowerOn)
+                                StepperRow(label: "절전 대기 시간 (분)", value: $vm.sleepMinutes, range: 1...120)
+                                InspectorRow(label: "자동 전원 꺼짐") {
+                                    Picker("", selection: $vm.powerOffMinutes) {
+                                        Text("끄지 않음").tag(0)
+                                        Text("30분").tag(30)
+                                        Text("1시간 (60분)").tag(60)
+                                        Text("2시간 (120분)").tag(120)
+                                        Text("4시간 (240분)").tag(240)
+                                        Text("8시간 (480분)").tag(480)
+                                        Text("12시간 (720분)").tag(720)
+                                    }
+                                    .pickerStyle(.menu)
+                                }
                                 InspectorRow(label: "유리 오염") {
                                     Picker("", selection: $vm.glassSensitivity) {
                                         Text("감지 끔").tag(0)
@@ -1166,7 +1178,7 @@ public struct DeviceUtilitySheet: View {
                             }
 
                         default:
-                            InspectorCard(title: "ESCI2Scanner 레지스터 직접 읽기·쓰기") {
+                            InspectorCard(title: "DS-785W ESC/I-2 레지스터 직접 읽기·쓰기") {
                                 InspectorRow(label: "레지스터") {
                                     Picker("", selection: $vm.customRegisterKey) {
                                         ForEach(vm.allESCI2Keys, id: \.self) { k in
@@ -1177,13 +1189,16 @@ public struct DeviceUtilitySheet: View {
                                 }
                                 RegisterGuidePanel(key: vm.customRegisterKey)
                                 InspectorRow(label: "정수 값") {
+                                    let isReadOnly = ESCI2RegisterGuide.info(for: vm.customRegisterKey)?.access == .readOnly
                                     HStack(spacing: 6) {
                                         TextField("값", text: $vm.customRegisterValueInput)
                                             .textFieldStyle(.roundedBorder)
                                             .frame(width: 96)
+                                            .disabled(isReadOnly)
                                         Button("읽기") { vm.inspectRegister() }
                                         Button("쓰기") { vm.writeCustomRegister() }
                                             .buttonStyle(.borderedProminent)
+                                            .disabled(isReadOnly)
                                     }
                                 }
                                 if !vm.inspectedRegisterSummary.isEmpty {

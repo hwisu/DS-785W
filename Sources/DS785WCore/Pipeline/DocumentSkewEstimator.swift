@@ -104,25 +104,37 @@ extension VisionProPipeline {
             rowIsPad[y] = lo >= 250 && hi - lo <= 3
         }
 
-        // Backing (ADF platen) reflectance
+        // Backing (ADF platen) reflectance: measure perimeter first so gamma-1.8 (`UG18`) platen levels
+        // override linear (`UG10`) hardware hints whenever the perimeter shows a clean uniform backing band.
+        var perim: [UInt8] = []
+        for x in stride(from: 0, to: sw, by: 2) {
+            for y in [0, 1, sh - 2, sh - 1] where !rowIsPad[y] {
+                perim.append(luma[y * sw + x])
+            }
+        }
+        for y in stride(from: 0, to: sh, by: 2) where !rowIsPad[y] {
+            for x in [0, 1, sw - 2, sw - 1] {
+                perim.append(luma[y * sw + x])
+            }
+        }
         let bgLevel: Double
-        if let bg = platenBG {
+        if perim.count >= 32 {
+            perim.sort()
+            let perimMed = Int(perim[perim.count / 2])
+            let perimIQR = Int(perim[(perim.count * 3) / 4]) - Int(perim[perim.count / 4])
+            if let bg = platenBG {
+                if perimIQR <= 24 && perimMed <= 190 && abs(perimMed - Int(bg.lumaCenter)) > 24 {
+                    bgLevel = Double(perimMed)
+                } else {
+                    bgLevel = Double(bg.lumaCenter)
+                }
+            } else {
+                bgLevel = Double(perimMed)
+            }
+        } else if let bg = platenBG {
             bgLevel = Double(bg.lumaCenter)
         } else {
-            var perim: [UInt8] = []
-            for x in stride(from: 0, to: sw, by: 2) {
-                for y in [0, 1, sh - 2, sh - 1] where !rowIsPad[y] {
-                    perim.append(luma[y * sw + x])
-                }
-            }
-            for y in stride(from: 0, to: sh, by: 2) where !rowIsPad[y] {
-                for x in [0, 1, sw - 2, sw - 1] {
-                    perim.append(luma[y * sw + x])
-                }
-            }
-            guard perim.count >= 32 else { return nil }
-            perim.sort()
-            bgLevel = Double(perim[perim.count / 2])
+            return nil
         }
 
         // Paper reflectance: median of all pixels clearly brighter than the backing. Works for any sheet size/position

@@ -181,19 +181,21 @@ final class DS785WCoreTests: XCTestCase {
         XCTAssertFalse(DS785WConstants.selectableResolutions.contains(2400))
         XCTAssertFalse(DS785WConstants.selectableResolutions.contains(4800))
 
-        // Verify exact 2 built-in profiles (`fast-300` speed-first & `hq-1200` quality-first), both locked to PDF
+        // Verify exact 2 built-in profiles (`fast-300` speed-first & `hq-600` optical quality-first), both locked to PDF
         XCTAssertEqual(ScanPreset.builtInDefaults.count, 2)
         let fastPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "fast-300" })!
         XCTAssertEqual(fastPreset.scanParameters.pipelineMode, .scannerHardware)
         XCTAssertEqual(fastPreset.scanParameters.dpi, 300)
+        XCTAssertEqual(fastPreset.scanParameters.colorMode, .autoColor)
         XCTAssertEqual(fastPreset.scanParameters.jpegQuality, 90)
         XCTAssertTrue(fastPreset.postProcessing.enableVisionOCR)
         XCTAssertEqual(fastPreset.outputRule.format, .searchablePDF)
         XCTAssertTrue(fastPreset.outputRule.openInFinderAfterSave)
 
-        let hqPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-1200" })!
+        let hqPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-600" })!
         XCTAssertEqual(hqPreset.scanParameters.pipelineMode, .macDirectISP)
-        XCTAssertEqual(hqPreset.scanParameters.dpi, 1200)
+        XCTAssertEqual(hqPreset.scanParameters.dpi, 600)
+        XCTAssertEqual(hqPreset.scanParameters.colorMode, .autoColor)
         XCTAssertEqual(hqPreset.outputRule.format, .searchablePDF)
         XCTAssertTrue(hqPreset.outputRule.openInFinderAfterSave)
 
@@ -263,7 +265,7 @@ final class DS785WCoreTests: XCTestCase {
         XCTAssertEqual(migrated.schemaVersion, DS785WAppConfig.currentSchemaVersion)
         XCTAssertEqual(migrated.presets.count, 2)
         XCTAssertEqual(migrated.defaultPresetID, "fast-300")
-        XCTAssertTrue(migrated.presets.contains(where: { $0.id == "hq-1200" }))
+        XCTAssertTrue(migrated.presets.contains(where: { $0.id == "hq-600" }))
     }
 
     func testPresetStoreAndESCLStatusParsing() {
@@ -592,6 +594,7 @@ final class DS785WCoreTests: XCTestCase {
         let blankJPEG = encodeTestJPEG(try makeBlankPageImage(width: 2480, height: 3508))
 
         var fastPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "fast-300" })!
+        fastPreset.scanParameters.colorMode = .color24 // isolate pure zero-redecode RGB JPEG->PDF passthrough speed
         fastPreset.postProcessing.enableVisionOCR = false // isolate pure zero-redecode JPEG->PDF passthrough speed
         fastPreset.outputRule.outputDirectory = tempDir.path
 
@@ -677,7 +680,7 @@ final class DS785WCoreTests: XCTestCase {
         )
 
         // 2. Direct verification of 5-stage Metal ISP denoising + paper-white leveling on mottled 218..242 paper grain
-        let hqPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-1200" })!
+        let hqPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-600" })!
         let developed = VisionProPipeline().developSensorRAWOnMac(
             cropped,
             dpi: 600,
@@ -792,7 +795,7 @@ final class DS785WCoreTests: XCTestCase {
         XCTAssertLessThan(croppedCard.height, cardH + 20, "Massive 15-inch bottom padding must be completely removed, got \(croppedCard.height)")
         XCTAssertGreaterThan(croppedCard.height, cardH - 60, "Small 90mm card height must be preserved, got \(croppedCard.height)")
 
-        let hqPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-1200" })!
+        let hqPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-600" })!
         var routing = hqPreset.outputRule
         routing.outputDirectory = tempDir.path
         let summary = try VisionProPipeline().processAndSave(
@@ -950,9 +953,10 @@ final class DS785WCoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
         let bookLines = (1...12).map { "제\($0)장 기본 개념 이항계수 Knuth TAOCP 1.2.6 — line \($0)" }
-        let hqPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-1200" })!
+        let hqPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-600" })!
         var params = hqPreset.scanParameters
-        params.dpi = 300 // keep test light: no 4x upscale
+        params.dpi = 300 // keep test light
+        params.colorMode = .color24
         var routing = hqPreset.outputRule
         routing.outputDirectory = tempDir.path
         routing.format = .losslessPNGFolder
@@ -1070,7 +1074,7 @@ final class DS785WCoreTests: XCTestCase {
             topPlaten: 150, bottomPlaten: 270, tiltDegrees: 0.7,
             lines: (1...30).map { "제\($0)장 이항계수와 다항계수 — Knuth TAOCP 1.2.6 benchmark line \($0)" }
         )
-        let hq = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-1200" })!
+        let hq = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-600" })!
         var routing = hq.outputRule
         routing.outputDirectory = tempDir.path
 
@@ -1243,7 +1247,7 @@ final class DS785WCoreTests: XCTestCase {
 
         // Mapping: fast mode "original" keeps the zero-decode passthrough; HQ "text" reproduces previous defaults
         let fast = ScanPreset.builtInDefaults.first { $0.id == "fast-300" }!
-        let hq = ScanPreset.builtInDefaults.first { $0.id == "hq-1200" }!
+        let hq = ScanPreset.builtInDefaults.first { $0.id == "hq-600" }!
         XCTAssertFalse(fast.resolvedAdjustments.requiresMacProcessing)
         let fastRun = fast.resolvedForExecution()
         XCTAssertTrue(fastRun.scanParameters.hardwareSkewCorrection)
@@ -1392,13 +1396,13 @@ final class DS785WCoreTests: XCTestCase {
             }
         }
 
-        // 1200 dpi option verification: grayscale & B&W stay 1-channel DeviceGray and B&W stays strictly binary 0/255
+        // 600 dpi optical option verification: grayscale & B&W stay 1-channel DeviceGray and B&W stays strictly binary 0/255
         let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ds785w-1200-opts-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("ds785w-600-opts-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
-        var hqGray = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-1200" })!
+        var hqGray = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-600" })!
         hqGray.scanParameters.colorMode = .grayscale8
         hqGray.scanParameters.autoCrop = false
         hqGray.postProcessing.enableVisionOCR = false
@@ -1422,12 +1426,12 @@ final class DS785WCoreTests: XCTestCase {
         guard let grayURL = graySummary.savedURLs.first,
               let graySrc = CGImageSourceCreateWithURL(grayURL as CFURL, nil),
               let grayOut = CGImageSourceCreateImageAtIndex(graySrc, 0, nil) else {
-            XCTFail("1200 dpi grayscale output must be written")
+            XCTFail("600 dpi grayscale output must be written")
             return
         }
-        XCTAssertEqual(grayOut.width, sample.width * 2)
-        XCTAssertEqual(grayOut.height, sample.height * 2)
-        XCTAssertEqual(grayOut.colorSpace?.model, .monochrome, "1200 dpi grayscale must stay 1-channel monochrome")
+        XCTAssertEqual(grayOut.width, sample.width)
+        XCTAssertEqual(grayOut.height, sample.height)
+        XCTAssertEqual(grayOut.colorSpace?.model, .monochrome, "600 dpi grayscale must stay 1-channel monochrome")
 
         var hqMono = hqGray
         hqMono.scanParameters.colorMode = .mono1
@@ -1445,12 +1449,12 @@ final class DS785WCoreTests: XCTestCase {
         guard let monoURL = monoSummary.savedURLs.first,
               let monoSrc = CGImageSourceCreateWithURL(monoURL as CFURL, nil),
               let monoOut = CGImageSourceCreateImageAtIndex(monoSrc, 0, nil) else {
-            XCTFail("1200 dpi mono1 output must be written")
+            XCTFail("600 dpi mono1 output must be written")
             return
         }
-        XCTAssertEqual(monoOut.width, sample.width * 2)
-        XCTAssertEqual(monoOut.height, sample.height * 2)
-        XCTAssertEqual(monoOut.colorSpace?.model, .monochrome, "1200 dpi mono1 must stay 1-channel monochrome")
+        XCTAssertEqual(monoOut.width, sample.width)
+        XCTAssertEqual(monoOut.height, sample.height)
+        XCTAssertEqual(monoOut.colorSpace?.model, .monochrome, "600 dpi mono1 must stay 1-channel monochrome")
         var monoPixels = [UInt8](repeating: 128, count: monoOut.width * monoOut.height)
         let monoCtx = CGContext(
             data: &monoPixels, width: monoOut.width, height: monoOut.height, bitsPerComponent: 8, bytesPerRow: monoOut.width,
@@ -1548,6 +1552,130 @@ final class DS785WCoreTests: XCTestCase {
         XCTAssertFalse(session.isSessionOpenAndCaptured)
     }
 
+    func testNativeESCI2RealDS785WFirmwareWireRegression() throws {
+        // Reproduce exact DS-785W firmware 05.20.NE15Q4 multi-section INFO/CAPA/RESA,
+        // strict PARA validation (rejects #DBP/#SIE/#QIT and #ACQ width > 8.50" with #par FAIL),
+        // and hardware JPEG streaming with SOF0 height=0 + trailing DNL (0xFFDC) + bare `#pen` + `#err ADF  PE  `.
+        let sampleImg = try makeSyntheticDocumentImage(width: 64, height: 48, tiltDegrees: 0, lines: [])
+        let jpegMutable = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(jpegMutable, "public.jpeg" as CFString, 1, nil) else {
+            XCTFail("Failed to create JPEG destination")
+            return
+        }
+        CGImageDestinationAddImage(dest, sampleImg, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        var streamedJPEG = Data(jpegMutable as Data)
+
+        // Simulate DS-785W PEDT/CRP streamed JPEG: zero out SOF0 height and insert DNL (0xFFDC 0004 0030) before EOI (0xFFD9)
+        var patchedSOF = false
+        var pos = 2
+        while pos + 9 < streamedJPEG.count {
+            if streamedJPEG[pos] == 0xFF && streamedJPEG[pos + 1] == 0xC0 {
+                streamedJPEG[pos + 5] = 0x00
+                streamedJPEG[pos + 6] = 0x00
+                patchedSOF = true
+                break
+            }
+            pos += 1
+        }
+        XCTAssertTrue(patchedSOF, "Test JPEG should contain SOF0 marker")
+        XCTAssertTrue(streamedJPEG.count >= 2 && streamedJPEG[streamedJPEG.count - 2] == 0xFF && streamedJPEG[streamedJPEG.count - 1] == 0xD9)
+        streamedJPEG.removeLast(2)
+        streamedJPEG.append(contentsOf: [0xFF, 0xDC, 0x00, 0x04, 0x00, 0x30, 0xFF, 0xD9]) // DNL height = 48
+
+        let mock = StrictDS785WFirmwareMockTransport(streamedJPEG: streamedJPEG)
+        let session = ESCI2Session(nativeTransportForTesting: mock)
+        try session.open(capture: true)
+
+        // 1. 300 dpi Fast preset (hardware JPEG, duplex, autoCrop, inscribed, skew, hardware blank-skip requested)
+        var fastPackets: [RawScannedPagePacket] = []
+        session.onRawPagePacket = { fastPackets.append($0) }
+        _ = try session.performScan(parameters: ScanPreset.builtInDefaults[0].scanParameters)
+        XCTAssertEqual(mock.lastParaAccepted, true, "fast-300 PARA must be accepted with #par OK on strict DS-785W mock")
+        XCTAssertEqual(fastPackets.count, 2, "Duplex scan must emit both front and back even with bare #pen + PE on final block")
+        XCTAssertEqual(fastPackets[0].surface, .front)
+        XCTAssertEqual(fastPackets[1].surface, .back)
+        XCTAssertEqual(fastPackets[0].height, 48, "DNL height must be extracted and patched into SOF0")
+        XCTAssertEqual(fastPackets[1].height, 48)
+        XCTAssertNotNil(ESCI2Session.decodeRawPacket(fastPackets[0]), "Normalized DNL JPEG must decode cleanly via ImageIO")
+        XCTAssertNotNil(ESCI2Session.decodeRawPacket(fastPackets[1]))
+        let optJPEG = LosslessJPEGOptimizer.optimize(fastPackets[0].rawData, keepJFIF: false)
+        XCTAssertTrue(optJPEG.count >= 2 && optJPEG[optJPEG.count - 2] == 0xFF && optJPEG[optJPEG.count - 1] == 0xD9)
+
+        // 2. 600 dpi HQ preset (macDirectISP, duplex, hardware auto-crop CRP at 600 dpi, JPEG fallback because FMT only lists JPG)
+        var hqPackets: [RawScannedPagePacket] = []
+        session.onRawPagePacket = { hqPackets.append($0) }
+        _ = try session.performScan(parameters: ScanPreset.builtInDefaults[1].scanParameters)
+        XCTAssertEqual(mock.lastParaAccepted, true, "hq-600 PARA must be accepted with #par OK on strict DS-785W mock")
+        XCTAssertTrue(mock.lastSentADFSubtokens.contains("CRP "), "hq-600 must enable DS-785W hardware auto-crop (#ADF CRP ) at 600 dpi")
+        XCTAssertEqual(hqPackets.count, 2)
+        XCTAssertEqual(hqPackets[0].dpi, 600)
+        XCTAssertEqual(hqPackets[0].width, 64, "SOF0 cropped width (64) must override pre-crop #pst width (5100)")
+        XCTAssertEqual(hqPackets[0].platenBGLevel?.red, 100)
+        XCTAssertEqual(hqPackets[1].platenBGLevel?.blue, 114)
+
+        // 3. Maintenance health & CAPA-aware writes
+        let health = session.readHealthSnapshot()
+        XCTAssertEqual(health.duplexScans, 16_734)
+        XCTAssertEqual(health.rollerKitCount, 16_734)
+        XCTAssertEqual(health.powerSaveMinutes, 5)
+        XCTAssertEqual(health.powerOffMinutes, 120)
+
+        // 4. Verify unsupported DS-785W registers are pruned from both NativeESCI2Session and curatedCatalog
+        let unsupportedKeys = [
+            "skipImageEnhancement", "quietMode", "directPowerOn",
+            "documentDriveCorrectionBack", "detectBlankPageEnabled", "overScanForCropping"
+        ]
+        let curatedKeys = Set(ESCI2Key.curatedCatalog.map(\.key))
+        let nativeKeys = Set(NativeESCI2Session.supportedRegisterKeys)
+        for key in unsupportedKeys {
+            XCTAssertFalse(nativeKeys.contains(key), "NativeESCI2Session must not expose unsupported DS-785W key '\(key)'")
+            XCTAssertFalse(curatedKeys.contains(key), "ESCI2Key.curatedCatalog must not expose unsupported DS-785W key '\(key)'")
+        }
+
+        // 5. Verify rawOverrides (JPEGQuality, laminatedPaperMode, eDocumentMode) wire cleanly on strict DS-785W mock
+        var overrideParams = ScanPreset.builtInDefaults[0].scanParameters
+        overrideParams.rawOverrides = [
+            ESCI2Key.jpegQuality: 95,
+            ESCI2Key.laminatedPaperMode: 1,
+            ESCI2Key.eDocumentMode: 1
+        ]
+        var overridePackets: [RawScannedPagePacket] = []
+        session.onRawPagePacket = { overridePackets.append($0) }
+        _ = try session.performScan(parameters: overrideParams)
+        XCTAssertEqual(mock.lastParaAccepted, true, "rawOverrides (#JPG/#LAM/#eDC) PARA must be accepted with #par OK on strict DS-785W mock")
+        XCTAssertEqual(overridePackets.count, 2)
+
+        // 6. Verify UG18 (gamma 1.8) overscan gray platen (~174,182,185) still crops cleanly even when linear BGLF (100,109,112) is passed
+        let ugW = 600, ugH = 800
+        var ugPixels = [UInt8](repeating: 255, count: ugW * ugH * 4)
+        for y in 0..<ugH {
+            for x in 0..<ugW {
+                let inSheet = (x >= 40 && x < 560 && y >= 50 && y < 750)
+                let off = (y * ugW + x) * 4
+                ugPixels[off] = inSheet ? 235 : 174
+                ugPixels[off + 1] = inSheet ? 235 : 182
+                ugPixels[off + 2] = inSheet ? 233 : 185
+                ugPixels[off + 3] = 255
+            }
+        }
+        let ugCtx = CGContext(
+            data: &ugPixels, width: ugW, height: ugH, bitsPerComponent: 8, bytesPerRow: ugW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        let ug18Image = ugCtx.makeImage()!
+        let linearBGLF = PlatenBGLevel(red: 100, redWidth: 29, green: 109, greenWidth: 29, blue: 112, blueWidth: 31, mono: 106, monoWidth: 29)
+        let ugCropped = VisionProPipeline.cropToPaperSheet(ug18Image, dpi: 300, platenBG: linearBGLF)
+        // 520x700 sheet minus 1.4 mm (17 px) bevel trim per side at 300 dpi -> ~486x666 px
+        XCTAssertLessThan(ugCropped.width, 530, "UG18 gray platen borders must be cropped even with linear BGLF hint (got \(ugCropped.width))")
+        XCTAssertGreaterThan(ugCropped.width, 475)
+        XCTAssertLessThan(ugCropped.height, 710, "UG18 gray top/bottom platen borders must be cropped (got \(ugCropped.height))")
+        XCTAssertGreaterThan(ugCropped.height, 655)
+
+        session.close()
+    }
+
     func testLosslessOutputCompressionJPEGAndOneBitPDF() throws {
         // 1. Bit-exact lossless JPEG Huffman optimization (0 pixel difference + significant byte reduction)
         let doc = try makeSyntheticDocumentImage(
@@ -1600,7 +1728,7 @@ final class DS785WCoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDir) }
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
-        var preset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-1200" })!
+        var preset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-600" })!
         preset.scanParameters.colorMode = .mono1
         preset.scanParameters.autoCrop = false
         preset.postProcessing.enableVisionOCR = false
@@ -1727,7 +1855,7 @@ final class DS785WCoreTests: XCTestCase {
             data: &faintPx, width: 600, height: 800, bitsPerComponent: 8, bytesPerRow: 600 * 4,
             space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         )!
-        var hqPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-1200" })!
+        var hqPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-600" })!
         hqPreset.scanParameters.autoCrop = false
         hqPreset.scanParameters.dpi = 300
         hqPreset.postProcessing.enableVisionOCR = false
@@ -1758,24 +1886,32 @@ final class DS785WCoreTests: XCTestCase {
             "5.3_스케줄링_알고리즘(Scheduling)"
         )
 
-        // 6. Non-destructive v7 -> v8 config migration fixes contrast == -8 and hq-1200 quality while preserving outputDirectory
+        // 6. Non-destructive v7 -> v10 config migration fixes contrast == -8, migrates hq-1200 -> hq-600, and preserves outputDirectory
         let cfgDir = tempDir.appendingPathComponent("cfg-migration", isDirectory: true)
         try FileManager.default.createDirectory(at: cfgDir, withIntermediateDirectories: true)
         var oldPresets = ScanPreset.builtInDefaults
+        oldPresets[1].id = "hq-1200"
+        oldPresets[1].name = "1200 dpi 고급"
+        oldPresets[1].scanParameters.dpi = 1200
+        oldPresets[1].scanParameters.colorMode = .color24
         oldPresets[1].outputRule.outputDirectory = "/tmp/custom-scans"
         oldPresets[1].postProcessing.pdfJPEGCompressionQuality = 0.95
         var poisonedAdj = ImageAdjustments().applying(.mixed)
         poisonedAdj.contrast = -8
         oldPresets[1].postProcessing.adjustments = poisonedAdj
-        let oldConfig = DS785WAppConfig(schemaVersion: 7, presets: oldPresets)
+        let oldConfig = DS785WAppConfig(schemaVersion: 7, defaultPresetID: "hq-1200", presets: oldPresets)
         let enc = JSONEncoder()
         try enc.encode(oldConfig).write(to: cfgDir.appendingPathComponent("config.json"))
         let migrated = ScanPresetStore(customDirectory: cfgDir).load()
         XCTAssertEqual(migrated.schemaVersion, DS785WAppConfig.currentSchemaVersion)
-        let migratedHQ = migrated.presets.first(where: { $0.id == "hq-1200" })!
+        XCTAssertEqual(migrated.defaultPresetID, "hq-600")
+        let migratedHQ = migrated.presets.first(where: { $0.id == "hq-600" })!
+        XCTAssertEqual(migratedHQ.name, "600 dpi 고급")
+        XCTAssertEqual(migratedHQ.scanParameters.dpi, 600)
+        XCTAssertEqual(migratedHQ.scanParameters.colorMode, .autoColor)
         XCTAssertEqual(migratedHQ.outputRule.outputDirectory, "/tmp/custom-scans", "Migration must preserve user output folder")
         XCTAssertEqual(migratedHQ.postProcessing.adjustments?.contrast, 0, "Migration must clear old -8 contrast bug")
-        XCTAssertEqual(migratedHQ.postProcessing.pdfJPEGCompressionQuality, 0.88, accuracy: 1e-6)
+        XCTAssertEqual(migratedHQ.postProcessing.pdfJPEGCompressionQuality, 0.85, accuracy: 1e-6)
 
         // 7. OptionPreviewRenderer live metrics reflect actual pixel improvements
         let beforeImg = OptionPreviewRenderer.renderOriginal(colorMode: .color24)
@@ -1834,7 +1970,7 @@ final class DS785WCoreTests: XCTestCase {
             "ds785w", "hq", "--dropout=red", "--no-ocr", "-o", exactPDFPath
         ])
         let baseHQ = try CLIParser.resolvePreset(args: hqArgs, config: DS785WAppConfig())
-        XCTAssertEqual(baseHQ.id, "hq-1200")
+        XCTAssertEqual(baseHQ.id, "hq-600")
         var overridden = try CLIParser.applyOverrides(hqArgs, to: baseHQ)
         XCTAssertEqual(overridden.scanParameters.colorMode, .grayscale8, "`--dropout red` must auto-switch color to gray")
         XCTAssertEqual(overridden.resolvedAdjustments.dropout, .red)
@@ -1881,6 +2017,168 @@ final class DS785WCoreTests: XCTestCase {
         XCTAssertEqual(migFast.scanParameters.jpegQuality, 90)
         XCTAssertTrue(migFast.postProcessing.enableVisionOCR)
         XCTAssertTrue(migFast.outputRule.openInFinderAfterSave)
+    }
+
+    func testUnifiedHQ600AutoThreeWayColorSeparationAndCalibratedJPEG() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ds785w-autocolor-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        // 1. Construct 4 representative textbook pages at 600x840:
+        //    (a) Color banner + text -> must classify as `.color24`
+        //    (b) Subtle gray shaded callout box (Y=244 on 255 paper) + text -> must classify as `.grayscale8`
+        //    (c) Pure black text on white paper -> must classify as `.mono1`
+        //    (d) Blank reverse side -> must be skipped
+        let w = 600, h = 840
+        let cs = CGColorSpaceCreateDeviceRGB()
+        func makePage(_ draw: (CGContext) -> Void) -> CGImage {
+            let ctx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            draw(ctx)
+            return ctx.makeImage()!
+        }
+
+        let colorPage = makePage { ctx in
+            ctx.setFillColor(red: 0.78, green: 0.72, blue: 0.44, alpha: 1) // olive-gold PART banner
+            ctx.fill(CGRect(x: 40, y: 420, width: 520, height: 340))
+            ctx.setFillColor(red: 0.08, green: 0.08, blue: 0.08, alpha: 1)
+            for y in stride(from: 100, to: 360, by: 36) {
+                ctx.fill(CGRect(x: 60, y: y, width: 420, height: 10))
+            }
+        }
+        let grayBoxPage = makePage { ctx in
+            // Subtle neutral gray shaded Gantt/diagram box (Y=245 on 255 paper) + crisp black outline & text bars
+            ctx.setFillColor(red: 245.0 / 255.0, green: 245.0 / 255.0, blue: 245.0 / 255.0, alpha: 1)
+            ctx.fill(CGRect(x: 80, y: 420, width: 440, height: 140))
+            ctx.setStrokeColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1)
+            ctx.setLineWidth(2)
+            ctx.stroke(CGRect(x: 80, y: 420, width: 440, height: 140))
+            ctx.setFillColor(red: 0.08, green: 0.08, blue: 0.08, alpha: 1)
+            for y in stride(from: 100, to: 360, by: 36) {
+                ctx.fill(CGRect(x: 60, y: y, width: 420, height: 10))
+            }
+        }
+        let pureTextPage = try makeSyntheticDocumentImage(
+            width: w, height: h, tiltDegrees: 0,
+            lines: ["600 dpi 색상 자동 분리", "Pure Black Text Page", "1-bit Lossless Flate"]
+        )
+        let blankPage = try makeBlankPageImage(width: w, height: h)
+
+        XCTAssertEqual(VisionProPipeline.classifyPageColorMode(colorPage), .color24)
+        XCTAssertEqual(VisionProPipeline.classifyPageColorMode(grayBoxPage), .grayscale8)
+        XCTAssertEqual(VisionProPipeline.classifyPageColorMode(pureTextPage), .mono1)
+
+        // 2. End-to-end `hq-600` PDF pipeline verification: inspect actual PDF XObject streams per page
+        var hq = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-600" })!
+        hq.scanParameters.autoCrop = false
+        hq.postProcessing.enableVisionOCR = false
+        hq.postProcessing.skipBlankPagesSoftware = true
+        var adj = hq.resolvedAdjustments
+        adj.deskew = .off
+        adj.backgroundRemoval = .off // keep synthetic Y=245 box exact
+        adj.textEnhancement = .off
+        hq.postProcessing.adjustments = adj
+        hq.outputRule.outputDirectory = tempDir.path
+        let run = hq.resolvedForExecution()
+
+        let summary = try VisionProPipeline().processAndSave(
+            pages: [
+                ScannedPage(pageIndex: 1, paperSerial: 1, surface: .front, cgImage: colorPage, dpi: 600),
+                ScannedPage(pageIndex: 2, paperSerial: 1, surface: .back, cgImage: blankPage, dpi: 600),
+                ScannedPage(pageIndex: 3, paperSerial: 2, surface: .front, cgImage: grayBoxPage, dpi: 600),
+                ScannedPage(pageIndex: 4, paperSerial: 2, surface: .back, cgImage: pureTextPage, dpi: 600)
+            ],
+            presetName: run.name,
+            scanParameters: run.scanParameters,
+            options: run.postProcessing,
+            routing: run.outputRule
+        )
+        XCTAssertEqual(summary.keptPageCount, 3)
+        XCTAssertEqual(summary.skippedBlankPages, 1)
+
+        guard let cgDoc = CGPDFDocument(URL(fileURLWithPath: summary.primaryOutputPath) as CFURL) else {
+            XCTFail("Generated auto-color PDF must open")
+            return
+        }
+        XCTAssertEqual(cgDoc.numberOfPages, 3)
+
+        func inspectPageXObject(_ pageNum: Int) -> (filter: String, bpc: Int, jpegComps: Int?, dqt0: Int?) {
+            let page = cgDoc.page(at: pageNum)!
+            var res: CGPDFDictionaryRef?
+            CGPDFDictionaryGetDictionary(page.dictionary!, "Resources", &res)
+            var xos: CGPDFDictionaryRef?
+            CGPDFDictionaryGetDictionary(res!, "XObject", &xos)
+            let box = NSMutableDictionary()
+            let ptr = Unmanaged.passRetained(box).toOpaque()
+            CGPDFDictionaryApplyFunction(xos!, { _, obj, ctx in
+                var st: CGPDFStreamRef?
+                if CGPDFObjectGetValue(obj, .stream, &st), let s = st, let sd = CGPDFStreamGetDictionary(s) {
+                    var bpc: CGPDFInteger = 0
+                    _ = CGPDFDictionaryGetInteger(sd, "BitsPerComponent", &bpc)
+                    var fPtr: UnsafePointer<CChar>?
+                    let filt = (CGPDFDictionaryGetName(sd, "Filter", &fPtr) && fPtr != nil) ? String(cString: fPtr!) : ""
+                    var fmt: CGPDFDataFormat = .raw
+                    let data = (CGPDFStreamCopyData(s, &fmt) as Data?) ?? Data()
+                    let out = Unmanaged<NSMutableDictionary>.fromOpaque(ctx!).takeUnretainedValue()
+                    out["filter"] = filt
+                    out["bpc"] = Int(bpc)
+                    if fmt == .jpegEncoded {
+                        out["jpeg"] = data
+                    }
+                }
+            }, ptr)
+            Unmanaged<NSMutableDictionary>.fromOpaque(ptr).release()
+            let filter = (box["filter"] as? String) ?? ""
+            let bpc = (box["bpc"] as? Int) ?? 0
+            var comps: Int?
+            var dqt0: Int?
+            if let jpeg = box["jpeg"] as? Data {
+                let bytes = [UInt8](jpeg)
+                var i = 2
+                while i + 4 < bytes.count {
+                    if bytes[i] != 0xFF { i += 1; continue }
+                    var m = bytes[i + 1]
+                    while m == 0xFF && i + 2 < bytes.count { i += 1; m = bytes[i + 1] }
+                    if m == 0xDA || m == 0xD9 { break }
+                    if m == 0xD8 { i += 2; continue }
+                    let len = (Int(bytes[i + 2]) << 8) | Int(bytes[i + 3])
+                    if (m == 0xC0 || m == 0xC2) && i + 9 < bytes.count {
+                        comps = Int(bytes[i + 9])
+                    } else if m == 0xDB && dqt0 == nil && i + 5 < bytes.count {
+                        dqt0 = Int(bytes[i + 5])
+                    }
+                    i += 2 + len
+                }
+            }
+            return (filter, bpc, comps, dqt0)
+        }
+
+        let p1 = inspectPageXObject(1)
+        XCTAssertEqual(p1.filter, "DCTDecode")
+        XCTAssertEqual(p1.bpc, 8)
+        XCTAssertEqual(p1.jpegComps, 3, "Color banner page must stay 3-channel RGB JPEG")
+        XCTAssertGreaterThanOrEqual(p1.dqt0 ?? 0, 4, "Calibrated ImageIO quality must avoid DQT=[1,1,...] bloat, got \(p1.dqt0 ?? -1)")
+
+        let p2 = inspectPageXObject(2)
+        XCTAssertEqual(p2.filter, "DCTDecode")
+        XCTAssertEqual(p2.bpc, 8)
+        XCTAssertEqual(p2.jpegComps, 1, "Shaded gray diagram page must be separated into 1-channel DeviceGray JPEG")
+
+        let p3 = inspectPageXObject(3)
+        XCTAssertEqual(p3.filter, "FlateDecode")
+        XCTAssertEqual(p3.bpc, 1, "Pure black text page must be separated into lossless 1-bit /FlateDecode")
+
+        // 3. CLI `--color auto` and legacy `hq-1200` alias resolution
+        let cliAuto = CLIArguments.parse(["ds785w", "scan", "hq-1200", "--color", "auto"])
+        let resolvedHQ = try CLIParser.resolvePreset(args: cliAuto, config: DS785WAppConfig())
+        XCTAssertEqual(resolvedHQ.id, "hq-600")
+        let appliedAuto = try CLIParser.applyOverrides(cliAuto, to: resolvedHQ)
+        XCTAssertEqual(appliedAuto.scanParameters.colorMode, .autoColor)
     }
 
     // MARK: - Test Image Helpers
@@ -2229,6 +2527,201 @@ private final class MockESCI2ScannerTransport: ESCI2ByteTransport {
                 h.append(ESCI2WireCodec.encodeFourCC("#pen") + ESCI2WireCodec.encodeDecimal(16) + ESCI2WireCodec.encodeDecimal(12))
                 h.append(ESCI2WireCodec.encodeFourCC("#lft") + ESCI2WireCodec.encodeDecimal(0))
                 appendReply(cmd: "IMG ", headerTokens: h, payload: rawPayload)
+            }
+
+        default:
+            appendReply(cmd: cmd)
+        }
+    }
+}
+
+/// Strict DS-785W firmware `05.20.NE15Q4` mock: reproduces multi-section `#ADF` INFO/CAPA and rejects
+/// unsupported tags (`#DBP`, `#SIE`, `#QIT`, `#CTR`, `#BRT`, `#THR`) or `#ACQ` width > 8.50" with `#par FAIL`.
+private final class StrictDS785WFirmwareMockTransport: ESCI2ByteTransport {
+    let isNetworkTransport = false
+    private let streamedJPEG: Data
+    private var mode = 0
+    private var pendingCommand: String?
+    private var pendingParamLen = 0
+    private var responseQueue = Data()
+    private var activeDPI = 600
+    private var imgStep = 0
+    var lastParaAccepted: Bool?
+    var lastSentADFSubtokens = Set<String>()
+
+    init(streamedJPEG: Data) {
+        self.streamedJPEG = streamedJPEG
+    }
+
+    func open() throws {}
+    func close() { mode = 0 }
+
+    func write(_ data: Data, committedReadLength: Int) throws {
+        if data.count == 2 && data[0] == 0x1C {
+            mode = (data[1] == 0x58) ? 1 : (data[1] == 0x59 ? 2 : 4)
+            responseQueue.append(0x06)
+            return
+        }
+        if let cmd = pendingCommand, pendingParamLen > 0 {
+            let p = data
+            pendingCommand = nil
+            pendingParamLen = 0
+            handleCommand(cmd, param: p)
+            return
+        }
+        guard data.count == 12 else { return }
+        let cmd = String(decoding: data[0..<4], as: UTF8.self)
+        let hexLen = String(decoding: data[5..<12], as: UTF8.self)
+        let paramLen = Int(hexLen, radix: 16) ?? 0
+        if paramLen > 0 {
+            pendingCommand = cmd
+            pendingParamLen = paramLen
+        } else {
+            handleCommand(cmd, param: nil)
+        }
+    }
+
+    func read(exact length: Int) throws -> Data {
+        guard responseQueue.count >= length else {
+            throw DS785WBridgeError.scannerOpenFailed(code: 202)
+        }
+        let out = responseQueue.prefix(length)
+        responseQueue.removeFirst(length)
+        return Data(out)
+    }
+
+    private func appendReply(cmd: String, headerTokens: Data = Data(), payload: Data = Data()) {
+        var hdr = ESCI2WireCodec.encodeFourCC(cmd)
+        hdr.append(ESCI2WireCodec.encodeHex(payload.count))
+        hdr.append(headerTokens)
+        while hdr.count < 64 { hdr.append(ESCI2WireCodec.encodeFourCC("#---")) }
+        responseQueue.append(hdr.prefix(64))
+        responseQueue.append(payload)
+    }
+
+    private func handleCommand(_ cmd: String, param: Data?) {
+        switch (mode, cmd) {
+        case (_, "FIN "):
+            mode = 0
+            appendReply(cmd: "FIN ")
+
+        case (4, "INFO"):
+            var p = ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("RKIT") + ESCI2WireCodec.encodeInt(200_000)
+            p.append(ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("BGLF"))
+            for v in [100, 29, 109, 29, 112, 31, 106, 29] { p.append(ESCI2WireCodec.encodeDecimal(v)) }
+            p.append(ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("BGLB"))
+            for v in [101, 31, 110, 31, 114, 33, 107, 31] { p.append(ESCI2WireCodec.encodeDecimal(v)) }
+            appendReply(cmd: "INFO", payload: p)
+
+        case (4, "CAPA"):
+            var p = ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("TOPF")
+                + ESCI2WireCodec.encodeInt(-118) + ESCI2WireCodec.encodeDecimal(118)
+            p.append(ESCI2WireCodec.encodeFourCC("#SAV") + ESCI2WireCodec.encodeFourCC("RANG")
+                + ESCI2WireCodec.encodeDecimal(1) + ESCI2WireCodec.encodeDecimal(120))
+            p.append(ESCI2WireCodec.encodeFourCC("#POF") + ESCI2WireCodec.encodeFourCC("LIST"))
+            for v in [0, 30, 60, 120, 240, 480, 720] { p.append(ESCI2WireCodec.encodeDecimal(v)) }
+            appendReply(cmd: "CAPA", payload: p)
+
+        case (4, "RESA"):
+            var p = ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("SCNT") + ESCI2WireCodec.encodeDecimal(0)
+            p.append(ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("DCNT") + ESCI2WireCodec.encodeInt(16_734))
+            p.append(ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("RKIT") + ESCI2WireCodec.encodeInt(16_734))
+            p.append(ESCI2WireCodec.encodeFourCC("#SAV") + ESCI2WireCodec.encodeDecimal(5))
+            p.append(ESCI2WireCodec.encodeFourCC("#POF") + ESCI2WireCodec.encodeDecimal(120))
+            p.append(ESCI2WireCodec.encodeFourCC("#GLS") + ESCI2WireCodec.encodeFourCC("LOW "))
+            appendReply(cmd: "RESA", payload: p)
+
+        case (_, "INFO"):
+            var p = ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("DPLX") + ESCI2WireCodec.encodeFourCC("1SCN")
+            p.append(ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("AREA")
+                + ESCI2WireCodec.encodeDecimal(850) + ESCI2WireCodec.encodeInt(1550))
+            p.append(ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("AMAX")
+                + ESCI2WireCodec.encodeDecimal(850) + ESCI2WireCodec.encodeInt(24000))
+            p.append(ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("RESO") + ESCI2WireCodec.encodeDecimal(600))
+            p.append(ESCI2WireCodec.encodeFourCC("#IMX") + ESCI2WireCodec.encodeInt(65535) + ESCI2WireCodec.encodeInt(65535))
+            p.append(ESCI2WireCodec.encodeFourCC("#PRD") + ESCI2WireCodec.encodeData(Data("DS-785W".utf8)))
+            p.append(ESCI2WireCodec.encodeFourCC("#PRV") + ESCI2WireCodec.encodeData(Data("05.20.NE15Q4".utf8)))
+            p.append(ESCI2WireCodec.encodeFourCC("#DSZ") + ESCI2WireCodec.encodeInt(1536))
+            appendReply(cmd: "INFO", payload: p)
+
+        case (_, "CAPA"):
+            var p = Data()
+            for adfTok in ["DPLX", "PEDT", "CRP ", "SKEW", "OVSN"] {
+                p.append(ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC(adfTok))
+            }
+            p.append(ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("DFL0") + ESCI2WireCodec.encodeFourCC("DFL1"))
+            p.append(ESCI2WireCodec.encodeFourCC("#ADF") + ESCI2WireCodec.encodeFourCC("RSMS")
+                + ESCI2WireCodec.encodeFourCC("LIST") + ESCI2WireCodec.encodeDecimal(300) + ESCI2WireCodec.encodeDecimal(600))
+            p.append(ESCI2WireCodec.encodeFourCC("#COL") + ESCI2WireCodec.encodeFourCC("LIST")
+                + ESCI2WireCodec.encodeFourCC("C024") + ESCI2WireCodec.encodeFourCC("M008"))
+            p.append(ESCI2WireCodec.encodeFourCC("#FMT") + ESCI2WireCodec.encodeFourCC("LIST") + ESCI2WireCodec.encodeFourCC("JPG "))
+            p.append(ESCI2WireCodec.encodeFourCC("#GMM") + ESCI2WireCodec.encodeFourCC("LIST")
+                + ESCI2WireCodec.encodeFourCC("UG10") + ESCI2WireCodec.encodeFourCC("UG18"))
+            p.append(ESCI2WireCodec.encodeFourCC("#CMX") + ESCI2WireCodec.encodeFourCC("LIST")
+                + ESCI2WireCodec.encodeFourCC("UNIT") + ESCI2WireCodec.encodeFourCC("UM08"))
+            for resKey in ["#RSM", "#RSS"] {
+                p.append(ESCI2WireCodec.encodeFourCC(resKey) + ESCI2WireCodec.encodeFourCC("LIST")
+                    + ESCI2WireCodec.encodeDecimal(300) + ESCI2WireCodec.encodeDecimal(600))
+            }
+            p.append(ESCI2WireCodec.encodeFourCC("#CRP") + ESCI2WireCodec.encodeFourCC("RANG")
+                + ESCI2WireCodec.encodeInt(-20) + ESCI2WireCodec.encodeDecimal(20))
+            p.append(ESCI2WireCodec.encodeFourCC("#LAM") + ESCI2WireCodec.encodeFourCC("LIST")
+                + ESCI2WireCodec.encodeFourCC("ON  ") + ESCI2WireCodec.encodeFourCC("OFF "))
+            p.append(ESCI2WireCodec.encodeFourCC("#eDC") + ESCI2WireCodec.encodeFourCC("LIST")
+                + ESCI2WireCodec.encodeFourCC("ON  ") + ESCI2WireCodec.encodeFourCC("OFF "))
+            p.append(ESCI2WireCodec.encodeFourCC("#APL") + ESCI2WireCodec.encodeFourCC("LIST")
+                + ESCI2WireCodec.encodeFourCC("NONE") + ESCI2WireCodec.encodeFourCC("ESP "))
+            appendReply(cmd: "CAPA", payload: p)
+
+        case (_, "STAT"):
+            appendReply(cmd: "STAT")
+
+        case (1, "PARA"):
+            var ok = true
+            let sections = ESCI2WireCodec.parseSections(param ?? Data())
+            let allowedKeys: Set<String> = ["#ADF", "#RSM", "#RSS", "#COL", "#FMT", "#JPG", "#GMM", "#CMX", "#CRP", "#LAM", "#eDC", "#APL", "#PAG", "#ACQ", "#BSZ"]
+            var dpi = activeDPI
+            var acqW = 0
+            for (k, args) in sections {
+                if !allowedKeys.contains(k) { ok = false }
+                if k == "#RSM", let v = args.first?.intValue { dpi = v; activeDPI = v }
+                if k == "#ADF" {
+                    let sub = Set(args.compactMap(\.fourCCValue))
+                    lastSentADFSubtokens = sub
+                    if !sub.contains("DPLX") || !sub.contains("PEDT") { ok = false }
+                }
+                if k == "#ACQ", args.count >= 4, let w = args[2].intValue { acqW = w }
+            }
+            // Reject width > 8.50" * dpi (exact DS-785W hardware rule)
+            if acqW > Int((8.50 * Double(dpi)).rounded(.down)) { ok = false }
+            lastParaAccepted = ok
+            let statusTag = ok ? "OK  " : "FAIL"
+            appendReply(cmd: "PARA", headerTokens: ESCI2WireCodec.encodeFourCC("#par") + ESCI2WireCodec.encodeFourCC(statusTag))
+
+        case (1, "RESA"):
+            let p = ESCI2WireCodec.encodeFourCC("#RSM") + ESCI2WireCodec.encodeNumber(activeDPI)
+                + ESCI2WireCodec.encodeFourCC("#FMT") + ESCI2WireCodec.encodeFourCC("JPG ")
+                + ESCI2WireCodec.encodeFourCC("#BSZ") + ESCI2WireCodec.encodeInt(262_144)
+            appendReply(cmd: "RESA", payload: p)
+
+        case (1, "TRDT"):
+            imgStep = 0
+            appendReply(cmd: "TRDT")
+
+        case (1, "IMG "):
+            if imgStep == 0 {
+                imgStep = 1
+                var h = ESCI2WireCodec.encodeFourCC("#typ") + ESCI2WireCodec.encodeFourCC("IMGA")
+                h.append(ESCI2WireCodec.encodeFourCC("#pst") + ESCI2WireCodec.encodeInt(5100) + ESCI2WireCodec.encodeDecimal(0) + ESCI2WireCodec.encodeDecimal(0))
+                h.append(ESCI2WireCodec.encodeFourCC("#pen")) // bare 4-byte #pen with no width/height tokens
+                h.append(ESCI2WireCodec.encodeFourCC("#lft") + ESCI2WireCodec.encodeDecimal(1))
+                appendReply(cmd: "IMG ", headerTokens: h, payload: streamedJPEG)
+            } else {
+                var h = ESCI2WireCodec.encodeFourCC("#typ") + ESCI2WireCodec.encodeFourCC("IMGB")
+                h.append(ESCI2WireCodec.encodeFourCC("#pst") + ESCI2WireCodec.encodeInt(5100) + ESCI2WireCodec.encodeDecimal(0) + ESCI2WireCodec.encodeDecimal(0))
+                h.append(ESCI2WireCodec.encodeFourCC("#pen")) // bare #pen combined with #err ADF  PE  
+                h.append(ESCI2WireCodec.encodeFourCC("#err") + ESCI2WireCodec.encodeFourCC("ADF ") + ESCI2WireCodec.encodeFourCC("PE  "))
+                appendReply(cmd: "IMG ", headerTokens: h, payload: streamedJPEG)
             }
 
         default:

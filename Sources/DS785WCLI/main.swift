@@ -37,20 +37,20 @@ func printUsage() {
     Epson Scan 2나 제조사 드라이버 없이 USB(IOKit) · Wi-Fi(ESC/I-2 · eSCL)로 바로 스캔합니다.
 
     빠른 사용법 (Sensible Defaults):
-      ds785w scan                                    기본값 스캔 (300 dpi 양면 컬러 · 빈 면 제거 · 한/영 OCR PDF)
+      ds785w scan                                    기본값 스캔 (300 dpi 양면 · 색상 자동 분리 · 빈 면 제거 · 한/영 OCR PDF)
       ds785w fast [-o ~/Desktop/doc.pdf]             300 dpi 고속 스캔 단축 명령
-      ds785w hq   [-o ~/Desktop/book.pdf]            1200 dpi 고급 스캔 (순백 배경·글자 보정·OCR)
+      ds785w hq   [-o ~/Desktop/book.pdf]            600 dpi 고급 스캔 (광학 최대 · 순백 배경·글자 보정·색상 자동 분리·OCR)
       ds785w convert <파일.pdf|이미지...> [-o out.pdf] 기존 PDF·이미지에 보정 + 한/영 검색 PDF 변환
 
     주요 명령어:
       scan [fast|hq|<preset-id>] [옵션]              스캔 실행 + 후처리 + 검색 가능 PDF 생성
-      fast [옵션] / hq [옵션]                         300 dpi 고속 / 1200 dpi 고급 바로 스캔
+      fast [옵션] / hq [옵션]                         300 dpi 고속 / 600 dpi 고급 바로 스캔
       convert | ocr <파일...> [옵션]                  기존 이미지(PNG/JPG/TIFF)·PDF 보정 및 OCR 변환
       discover [--ip <IP>] [--json]                  USB(0x04B8:0x01A3) 및 Wi-Fi 스캐너 탐색
       status [--usb | --wifi | --ip <IP>] [--json]   기기 상태·롤러 수명·잼 카운터·전원/기구 오프셋 조회
       presets [--json]                               저장된 스캔 프리셋 목록 출력
       doctor [--json]                                독립 드라이버·Vision OCR·환경 진단
-      tune [옵션] [--usb | --ip <IP>]                기구 오프셋(--top-front 등) 및 절전(--sleep/--power-off) 설정
+      tune [옵션] [--usb | --ip <IP>]                기구 오프셋(--top-front/--top-back/--drive) 및 절전(--sleep 1..120 / --power-off) 설정
       clean | calibrate [--usb | --ip <IP>]          하드웨어 롤러 클리닝 / CIS 센서 캘리브레이션
       caps [--hidden] [--live] [--usb]               하드웨어 레지스터 목록 또는 실기기 기능 덤프
       get <key> / set <key> <int> [--maintenance]    특정 ESC/I-2 레지스터 읽기/쓰기
@@ -59,9 +59,9 @@ func printUsage() {
 
     스캔 · 보정 옵션:
       -o, --out <폴더 또는 .pdf 파일>                저장 폴더 또는 정확한 출력 PDF 파일 경로 지정
-      -m, --mode <fast|hq>                           스캔 모드 선택 (fast=300dpi 고속, hq=1200dpi 고급)
-      -d, --dpi <50..1200>                           해상도 지정 (광학 75~600, 1200은 600 RAW→업스케일)
-      -c, --color <color|gray|bw>                    색상 (컬러 / 회색조 / 1비트 흑백)
+      -m, --mode <fast|hq>                           스캔 모드 선택 (fast=300dpi 고속, hq=600dpi 고급)
+      -d, --dpi <50..600>                            해상도 지정 (광학 네이티브 50~600 dpi)
+      -c, --color <auto|color|gray|bw>               색상 (자동 분리 / 컬러 / 회색조 / 1비트 흑백)
       --duplex / --simplex                           양면(기본값) / 단면
       --doc-type <original|text|mixed|photo|form>    문서 프리셋 한 번에 적용
       --bg-removal <off|standard|high>               배경 제거 (표준: 회색 도표·컬러 배너 보존)
@@ -123,7 +123,7 @@ func runDoctor(json: Bool) throws {
         print("• 외부 프레임워크  : 감지됨 (\(loadedFW.joined(separator: ", ")))")
     }
     print("• ESCI2 제어 키    : 총 \(allKeys.count)개 프로퍼티 (우선순위 키 \(priorKeys.count)개 확인)")
-    print("• 지원 해상도      : 광학 네이티브 \(report.opticalResolutions.map(String.init).joined(separator: ", ")) dpi + 1200 dpi (업스케일)")
+    print("• 지원 해상도      : 광학 네이티브 \(report.opticalResolutions.map(String.init).joined(separator: ", ")) dpi")
     print("• Apple Vision OCR : 한국어(ko-KR)=\(ocrLangs.contains("ko-KR") ? "지원" : "미지원"), 영어(en-US)=\(ocrLangs.contains("en-US") ? "지원" : "미지원"), 일본어(ja-JP)=\(ocrLangs.contains("ja-JP") ? "지원" : "미지원")")
 }
 
@@ -177,15 +177,16 @@ struct DS785WCLIMain {
                     print("• 급지대 용지 감지   : \(snap.documentLoaded ? "용지 있음 (Ready)" : "비어 있음")")
                     print("• 유리 오염 / 에러   : 유리상태=\(snap.sensorGlassStatus) (민감도 \(snap.sensorGlassDirtSensitivity)), 에러=\(snap.errorStatus) (코드 \(snap.errorCode))")
                     print("• 누적 스캔 매수     : 총 \(snap.totalScans)매 (단면 \(snap.simplexScans) / 양면 \(snap.duplexScans))")
-                    if snap.rollerKitCount > 0 && snap.pickupRollerCount == 0 {
+                    if snap.pickupRollerCount == 0 && snap.retardRollerCount == 0 {
                         print("• 롤러 키트 수명     : \(snap.rollerKitCount) / \(snap.rollerKitLifeLimit) (\(String(format: "%.1f%%", snap.rollerUsageRatio * 100)))")
                     } else {
                         print("• 픽업 롤러 수명     : \(snap.pickupRollerCount) / \(snap.pickupRollerLifeLimit) (\(String(format: "%.1f%%", snap.rollerUsageRatio * 100)))")
                         print("• 분리 롤러 / 패드   : 분리롤러 \(snap.retardRollerCount)/\(snap.retardRollerLifeLimit), 분리패드 \(snap.separationPadCount)/\(snap.separationPadLifeLimit)")
                     }
                     print("• 잼 / 이중급지 / 보호: 용지걸림 \(snap.paperJamCount)회, 초음파 이중급지 \(snap.ultraSonicDoubleFeedCount)회, 원고보호 정지 \(snap.paperProtectionCount)회")
-                    print("• 전원 정책          : 절전 \(snap.powerSaveMinutes)분, 자동꺼짐 \(snap.powerOffMinutes)분, 전원인가 자동부팅=\(snap.directPowerOn != 0 ? "켜짐" : "꺼짐")")
-                    print("• 기구 영점 보정치   : 상단(앞/뒤)=(\(snap.topCorrectionFront), \(snap.topCorrectionBack)), 이송배율(앞/뒤)=(\(snap.driveCorrectionFront), \(snap.driveCorrectionBack))")
+                    let powerOffLabel = snap.powerOffMinutes == 0 ? "끄지 않음" : "\(snap.powerOffMinutes)분"
+                    print("• 전원 정책          : 절전 \(snap.powerSaveMinutes)분, 자동꺼짐 \(powerOffLabel)")
+                    print("• 기구 영점 보정치   : 상단(앞/뒤)=(\(snap.topCorrectionFront), \(snap.topCorrectionBack)), 모터 이송배율=\(snap.driveCorrectionFront)")
                 }
 
             case "caps":
@@ -238,26 +239,29 @@ struct DS785WCLIMain {
             case "tune":
                 let target = try await opts.targetOverride()
                 let (_, current) = try await controller.fetchHealthSnapshot(target: target)
-                let topF = opts.values["top-front"].flatMap(Int.init) ?? current.topCorrectionFront
-                let topB = opts.values["top-back"].flatMap(Int.init) ?? current.topCorrectionBack
-                let drvF = opts.values["drive-front"].flatMap(Int.init) ?? current.driveCorrectionFront
-                let drvB = opts.values["drive-back"].flatMap(Int.init) ?? current.driveCorrectionBack
+                let topF = max(-30, min(30, opts.values["top-front"].flatMap(Int.init) ?? current.topCorrectionFront))
+                let topB = max(-30, min(30, opts.values["top-back"].flatMap(Int.init) ?? current.topCorrectionBack))
+                let rawDrive = opts.values["drive"].flatMap(Int.init)
+                    ?? opts.values["drive-front"].flatMap(Int.init)
+                    ?? current.driveCorrectionFront
+                let drvF = max(-40, min(40, rawDrive))
                 try await controller.applyMechanicalOffsets(
                     topFront: topF,
                     topBack: topB,
                     driveFront: drvF,
-                    driveBack: drvB,
+                    driveBack: 0,
                     target: target
                 )
 
-                if opts.values["sleep"] != nil || opts.values["power-off"] != nil || opts.values["direct-power-on"] != nil {
-                    let sleepM = opts.values["sleep"].flatMap(Int.init) ?? current.powerSaveMinutes
-                    let offM = opts.values["power-off"].flatMap(Int.init) ?? current.powerOffMinutes
-                    let dpo = (opts.values["direct-power-on"].flatMap(Int.init) ?? current.directPowerOn) != 0
+                if opts.values["sleep"] != nil || opts.values["power-off"] != nil {
+                    let sleepM = max(1, min(120, opts.values["sleep"].flatMap(Int.init) ?? current.powerSaveMinutes))
+                    let rawOff = opts.values["power-off"].flatMap(Int.init) ?? current.powerOffMinutes
+                    let validOffs = [0, 30, 60, 120, 240, 480, 720]
+                    let offM = validOffs.min(by: { abs($0 - rawOff) < abs($1 - rawOff) }) ?? 60
                     try await controller.applyPowerSettings(
                         sleepMinutes: sleepM,
                         powerOffMinutes: offM,
-                        directPowerOn: dpo,
+                        directPowerOn: false,
                         glassSensitivity: current.sensorGlassDirtSensitivity,
                         target: target
                     )
@@ -333,7 +337,7 @@ struct DS785WCLIMain {
                     Foundation.exit(1)
                 }
                 let cfg = controller.store.load()
-                let baseHQ = cfg.presets.first(where: { $0.id == "hq-1200" }) ?? ScanPreset.builtInDefaults[1]
+                let baseHQ = cfg.presets.first(where: { $0.id == "hq-600" || $0.id == "hq-1200" }) ?? ScanPreset.builtInDefaults[1]
                 var preset = baseHQ
                 // Offline convert defaults: keep original page dimensions/DPI unless user passes --dpi / --deskew
                 preset.scanParameters.autoCrop = false
