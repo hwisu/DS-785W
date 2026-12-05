@@ -1,0 +1,41 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<style>
+:root { color-scheme: light dark; }
+body {
+  font: 13px -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  margin: 0;
+  line-height: 1.45;
+}
+h2 { font-size: 15px; margin: 14px 0 8px; }
+h2:first-child { margin-top: 0; }
+ul { padding-left: 20px; }
+li { margin-bottom: 5px; }
+code, pre {
+  background: rgba(127, 127, 127, 0.18);
+  color: inherit;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+code { padding: 1px 4px; }
+pre  { padding: 8px 10px; font-size: 12px; overflow-x: auto; white-space: pre-wrap; }
+b { font-weight: 600; }
+</style>
+</head><body>
+<h2>Installed</h2>
+<p>Open <b>DS-785W Studio</b> from <b>Applications</b> or Spotlight.</p>
+<ul>
+<li><b>USB:</b> plug in your DS-785W and scan immediately &mdash; no Epson software required.</li>
+<li><b>Wi-Fi:</b> keep the Mac and scanner on the same network and allow Local Network access when prompted.</li>
+<li><b>Two modes:</b> choose <b>300 dpi 고속</b> for maximum hardware speed, or <b>1200 dpi 고급</b> for Mac optical restoration and searchable PDF OCR.</li>
+</ul>
+<h2>Command-line tool (ds785w)</h2>
+<p>If you kept the optional CLI checked, you can run:</p>
+<pre>ds785w discover
+ds785w status
+ds785w scan --preset fast-300
+ds785w scan --preset hq-1200 --out ~/Desktop</pre>
+<h2>Uninstall</h2>
+<pre>sudo rm -rf "/Applications/DS-785W Studio.app" /usr/local/bin/ds785w</pre>
+<p>Documentation and source code:<br>
+<code>github.com/hwisu/DS-785W</code> &rarr; README.md / README.KO.md</p>
+</body></html>

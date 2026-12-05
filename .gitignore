@@ -1,0 +1,25 @@
+# SwiftPM & Xcode build outputs
+.build/
+.swiftpm/
+*.xcresult/
+*.dSYM/
+
+# Packaged app, CLI & installer artifacts
+Dist/
+build/
+*.pkg
+*.dmg
+
+# Local runtime config & scratch outputs
+.ds785w-config/
+scan-*.pdf
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.tiff
+
+# macOS Finder & external-volume AppleDouble metadata
+.DS_Store
+._*
+**/._*

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>DIST_TITLE</title>
+    <organization>com.hwisu</organization>
+    <domains enable_localSystem="true" enable_anywhere="false" enable_currentUserHome="false"/>
+    <options customize="always" require-scripts="true" hostArchitectures="arm64,x86_64"/>
+    <allowed-os-versions>
+        <os-version min="13.0"/>
+    </allowed-os-versions>
+
+    <welcome    file="welcome.html"    mime-type="text/html"/>
+    <license    file="license.txt"     mime-type="text/plain"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+
+    <choices-outline>
+        <line choice="com.hwisu.ds-785w.app"/>
+        <line choice="com.hwisu.ds-785w.cli"/>
+    </choices-outline>
+
+    <choice id="com.hwisu.ds-785w.app"
+            title="CHOICE_APP_TITLE"
+            description="CHOICE_APP_DESC"
+            start_selected="true"
+            start_enabled="false">
+        <pkg-ref id="com.hwisu.ds-785w.app"/>
+    </choice>
+
+    <choice id="com.hwisu.ds-785w.cli"
+            title="CHOICE_CLI_TITLE"
+            description="CHOICE_CLI_DESC"
+            start_selected="true"
+            start_enabled="true">
+        <pkg-ref id="com.hwisu.ds-785w.cli"/>
+    </choice>
+
+    <pkg-ref id="com.hwisu.ds-785w.app" version="VERSION" onConclusion="none">app.pkg</pkg-ref>
+    <pkg-ref id="com.hwisu.ds-785w.cli" version="VERSION" onConclusion="none">cli.pkg</pkg-ref>
+</installer-gui-script>

@@ -1,0 +1,5 @@
+"DIST_TITLE" = "DS-785W Studio";
+"CHOICE_APP_TITLE" = "DS-785W Studio 앱 (/Applications)";
+"CHOICE_APP_DESC" = "Epson Scan 2나 제조사 드라이버 없이 USB(IOKit) 및 Wi-Fi(ESC/I-2 · eSCL)로 DS-785W 스캐너를 바로 제어하는 독립형 macOS 스캔 앱입니다. 300 dpi 고속 하드웨어 스캔, 1200 dpi Mac 고화질 보정, 한국어/영어 검색 가능 PDF(Vision OCR)를 지원합니다.";
+"CHOICE_CLI_TITLE" = "ds785w 터미널 도구 (/usr/local/bin/ds785w)";
+"CHOICE_CLI_DESC" = "터미널이나 자동화 스크립트에서 스캔·상태 확인·소모품 카운터 조회를 실행하는 커맨드라인 도구입니다. GUI 앱만 필요하면 선택을 해제할 수 있습니다.";

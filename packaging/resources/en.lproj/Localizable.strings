@@ -1,0 +1,5 @@
+"DIST_TITLE" = "DS-785W Studio";
+"CHOICE_APP_TITLE" = "DS-785W Studio App (/Applications)";
+"CHOICE_APP_DESC" = "Standalone macOS scanning app for the Epson WorkForce DS-785W over USB (IOKit) and Wi-Fi (ESC/I-2 and eSCL). Requires zero Epson software or drivers. Supports 300 dpi hardware fast scan, 1200 dpi Mac optical ISP, and searchable PDF (Apple Vision OCR).";
+"CHOICE_CLI_TITLE" = "ds785w Command-Line Tool (/usr/local/bin/ds785w)";
+"CHOICE_CLI_DESC" = "Terminal client for scripted scanning, health/counter queries, and hardware maintenance. Uncheck if you only want the GUI app.";

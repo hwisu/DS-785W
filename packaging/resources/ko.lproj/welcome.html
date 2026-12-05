@@ -1,0 +1,39 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<style>
+:root { color-scheme: light dark; }
+body {
+  font: 13px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Helvetica Neue", sans-serif;
+  margin: 0;
+  line-height: 1.5;
+}
+h2 { font-size: 15px; margin: 14px 0 8px; }
+h2:first-child { margin-top: 0; }
+ul { padding-left: 20px; }
+li { margin-bottom: 5px; }
+code, pre {
+  background: rgba(127, 127, 127, 0.18);
+  color: inherit;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+code { padding: 1px 4px; }
+pre  { padding: 8px 10px; font-size: 12px; overflow-x: auto; white-space: pre-wrap; }
+b { font-weight: 600; }
+</style>
+</head><body>
+<h2>DS-785W Studio</h2>
+<p>Epson Scan 2나 제조사 드라이버 없이 macOS에서 <b>Epson WorkForce DS-785W</b>를
+USB와 Wi-Fi로 바로 스캔하는 독립형 스캔 앱과 터미널 도구를 설치합니다.</p>
+<p>설치 항목:</p>
+<ul>
+<li><b>DS-785W Studio.app</b> &mdash; <code>/Applications</code>에 설치되는 네이티브 macOS 앱입니다.
+  300 dpi 고속 하드웨어 스캔, 1200 dpi Mac 고화질 보정(조명 정규화·배경 제거·텍스트 향상·망점 제거·펀치 구멍 복원·자동 회전),
+  실시간 1:1 전/후 미리보기, Apple Vision 기반 검색 가능 PDF를 지원합니다.</li>
+<li><b>ds785w</b> (선택 사항) &mdash; <code>/usr/local/bin/ds785w</code>에 설치되는 커맨드라인 스캔·진단 도구입니다.</li>
+</ul>
+<h2>독립형 드라이버 · 유니버설 바이너리</h2>
+<p>Apple Silicon(arm64)과 Intel(x86_64) 맥을 모두 지원하는 네이티브 유니버설 바이너리입니다.
+USB(IOKit)와 Wi-Fi(ESC/I-2 · eSCL) 통신을 직접 구현하여 <b>Epson 관련 소프트웨어가 전혀 없어도 동작</b>합니다.
+백그라운드 데몬이나 시스템 커널 확장은 설치하지 않습니다.</p>
+<p>이 소프트웨어는 독립 오픈소스 프로젝트(MIT 라이선스)이며 Seiko Epson Corporation의 공식 제품이 아닙니다.</p>
+</body></html>

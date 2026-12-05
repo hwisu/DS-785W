@@ -1,0 +1,22 @@
+#!/bin/bash
+#
+# Runs as root after DS-785W Studio.app is installed into /Applications.
+# Every step is tolerant so the installer never fails after files are in place.
+#
+
+APP="/Applications/DS-785W Studio.app"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+LOG="/var/log/install.log"
+
+log() { echo "ds785w-studio: $1" | /usr/bin/tee -a "$LOG" >/dev/null 2>&1; }
+
+if [ -d "$APP" ]; then
+  /usr/bin/xattr -dr com.apple.quarantine "$APP" >/dev/null 2>&1 || true
+  if [ -x "$LSREGISTER" ]; then
+    "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+  fi
+  /usr/bin/mdimport "$APP" >/dev/null 2>&1 || true
+  log "registered $APP with LaunchServices"
+fi
+
+exit 0
