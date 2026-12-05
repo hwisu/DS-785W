@@ -186,12 +186,16 @@ final class DS785WCoreTests: XCTestCase {
         let fastPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "fast-300" })!
         XCTAssertEqual(fastPreset.scanParameters.pipelineMode, .scannerHardware)
         XCTAssertEqual(fastPreset.scanParameters.dpi, 300)
+        XCTAssertEqual(fastPreset.scanParameters.jpegQuality, 90)
+        XCTAssertTrue(fastPreset.postProcessing.enableVisionOCR)
         XCTAssertEqual(fastPreset.outputRule.format, .searchablePDF)
+        XCTAssertTrue(fastPreset.outputRule.openInFinderAfterSave)
 
         let hqPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-1200" })!
         XCTAssertEqual(hqPreset.scanParameters.pipelineMode, .macDirectISP)
         XCTAssertEqual(hqPreset.scanParameters.dpi, 1200)
         XCTAssertEqual(hqPreset.outputRule.format, .searchablePDF)
+        XCTAssertTrue(hqPreset.outputRule.openInFinderAfterSave)
 
         // Verify linear 1:1 LUT [0..255] avoids in-scanner highlight clipping (210->255)
         let linearLUT = ESCI2Session.buildGammaLUTData(gamma: 1.0)
@@ -588,6 +592,7 @@ final class DS785WCoreTests: XCTestCase {
         let blankJPEG = encodeTestJPEG(try makeBlankPageImage(width: 2480, height: 3508))
 
         var fastPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "fast-300" })!
+        fastPreset.postProcessing.enableVisionOCR = false // isolate pure zero-redecode JPEG->PDF passthrough speed
         fastPreset.outputRule.outputDirectory = tempDir.path
 
         let (stream, continuation) = AsyncThrowingStream<RawScannedPagePacket, Error>.makeStream()
@@ -1130,13 +1135,15 @@ final class DS785WCoreTests: XCTestCase {
         let fast = ScanPreset.builtInDefaults.first(where: { $0.id == "fast-300" })!
         var params = fast.scanParameters
         params.dpi = 150
+        var fastOpts = fast.postProcessing
+        fastOpts.enableVisionOCR = false
         var routing = fast.outputRule
         routing.outputDirectory = tempDir.path
         let summary = try await VisionProPipeline().processStreamAndSave(
             packetStream: stream,
             presetName: fast.name,
             scanParameters: params,
-            options: fast.postProcessing,
+            options: fastOpts,
             routing: routing,
             onPageEvent: { tracker.handle($0) }
         )
@@ -1793,6 +1800,87 @@ final class DS785WCoreTests: XCTestCase {
             before: beforeImg, after: photoAfter, adjustments: ImageAdjustments().applying(.photo), colorMode: .color24, pipelineMode: .macDirectISP
         )
         XCTAssertGreaterThan(photoMetrics.halftoneReductionPercent, 30, "Photo preset descreening must report halftone reduction")
+    }
+
+    func testCLIArgumentParserOverridesExplicitPDFOutputAndConvertPDF() throws {
+        // 1. Boolean flags (`--usb`, `--punch-holes`, `--auto-rotate`) must never swallow positional args (`hq-1200`)
+        let parsed = CLIArguments.parse([
+            "ds785w", "scan", "--usb", "hq-1200", "-o", "/tmp/my_book.pdf",
+            "--bg-removal", "high", "--punch-holes", "--auto-rotate", "--no-ocr"
+        ])
+        XCTAssertEqual(parsed.command, "scan")
+        XCTAssertTrue(parsed.flags.contains("usb"))
+        XCTAssertTrue(parsed.flags.contains("punch-holes"))
+        XCTAssertTrue(parsed.flags.contains("auto-rotate"))
+        XCTAssertTrue(parsed.flags.contains("no-ocr"))
+        XCTAssertEqual(parsed.positional, ["hq-1200"])
+        XCTAssertEqual(parsed.values["out"], "/tmp/my_book.pdf")
+        XCTAssertEqual(parsed.values["bg-removal"], "high")
+
+        // 2. Sensible default command when flags start immediately: `ds785w -o /tmp/quick.pdf` -> `scan`
+        let quickParsed = CLIArguments.parse(["ds785w", "-o", "/tmp/quick.pdf", "--simplex"])
+        XCTAssertEqual(quickParsed.command, "scan")
+        XCTAssertEqual(quickParsed.values["out"], "/tmp/quick.pdf")
+        XCTAssertTrue(quickParsed.flags.contains("simplex"))
+
+        // 3. `fast` / `hq` shortcuts + `--dropout red` auto-switching color to gray + explicit `.pdf` file path
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ds785w-cli-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let exactPDFPath = tempDir.appendingPathComponent("exact_output.pdf").path
+        let hqArgs = CLIArguments.parse([
+            "ds785w", "hq", "--dropout=red", "--no-ocr", "-o", exactPDFPath
+        ])
+        let baseHQ = try CLIParser.resolvePreset(args: hqArgs, config: DS785WAppConfig())
+        XCTAssertEqual(baseHQ.id, "hq-1200")
+        var overridden = try CLIParser.applyOverrides(hqArgs, to: baseHQ)
+        XCTAssertEqual(overridden.scanParameters.colorMode, .grayscale8, "`--dropout red` must auto-switch color to gray")
+        XCTAssertEqual(overridden.resolvedAdjustments.dropout, .red)
+        XCTAssertFalse(overridden.postProcessing.enableVisionOCR)
+        XCTAssertFalse(overridden.outputRule.openInFinderAfterSave, "CLI must stay quiet by default unless --open")
+        XCTAssertEqual(overridden.outputRule.explicitOutputFilePath, exactPDFPath)
+
+        // Write directly to the explicit `.pdf` path and verify `CLIParser.loadInputPages` can reload that PDF
+        overridden.scanParameters.autoCrop = false
+        overridden.scanParameters.dpi = 150
+        overridden.postProcessing.skipBlankPagesSoftware = false
+        var adj = overridden.resolvedAdjustments
+        adj.deskew = .off
+        overridden.postProcessing.adjustments = adj
+        let runPreset = overridden.resolvedForExecution()
+        let summary = try VisionProPipeline().processAndSave(
+            pages: [ScannedPage(pageIndex: 1, paperSerial: 1, surface: .front, cgImage: OptionPreviewRenderer.sampleDocument, dpi: 150)],
+            presetName: "CLI_Test",
+            scanParameters: runPreset.scanParameters,
+            options: runPreset.postProcessing,
+            routing: runPreset.outputRule
+        )
+        XCTAssertEqual(summary.primaryOutputPath, exactPDFPath)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exactPDFPath))
+
+        let reloadedPages = try CLIParser.loadInputPages(from: [exactPDFPath], fallbackDPI: 150)
+        XCTAssertEqual(reloadedPages.count, 1, "CLI `convert` must load existing PDF pages cleanly")
+        XCTAssertGreaterThan(reloadedPages[0].cgImage.width, 100)
+
+        // 4. Non-destructive v8 -> v9 migration upgrades fast-300 JPEG Q=90 & OCR=true while keeping user outputDirectory
+        let migDir = tempDir.appendingPathComponent("cfg-v8-v9", isDirectory: true)
+        try FileManager.default.createDirectory(at: migDir, withIntermediateDirectories: true)
+        var v8Presets = ScanPreset.builtInDefaults
+        v8Presets[0].scanParameters.jpegQuality = 80
+        v8Presets[0].postProcessing.enableVisionOCR = false
+        v8Presets[0].outputRule.outputDirectory = "/tmp/my-scans-v8"
+        v8Presets[0].outputRule.openInFinderAfterSave = false
+        let v8Cfg = DS785WAppConfig(schemaVersion: 8, presets: v8Presets)
+        try JSONEncoder().encode(v8Cfg).write(to: migDir.appendingPathComponent("config.json"))
+        let migratedV9 = ScanPresetStore(customDirectory: migDir).load()
+        XCTAssertEqual(migratedV9.schemaVersion, DS785WAppConfig.currentSchemaVersion)
+        let migFast = migratedV9.presets.first(where: { $0.id == "fast-300" })!
+        XCTAssertEqual(migFast.outputRule.outputDirectory, "/tmp/my-scans-v8", "v8->v9 migration must preserve user output folder")
+        XCTAssertEqual(migFast.scanParameters.jpegQuality, 90)
+        XCTAssertTrue(migFast.postProcessing.enableVisionOCR)
+        XCTAssertTrue(migFast.outputRule.openInFinderAfterSave)
     }
 
     // MARK: - Test Image Helpers

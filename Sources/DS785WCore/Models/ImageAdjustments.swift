@@ -253,6 +253,17 @@ public struct ImageAdjustments: Codable, Hashable, Sendable {
         dropout != .none || colorEnhance != .none
     }
 
+    /// True when any option inside the collapsible "고급 옵션" section differs from its sensible default.
+    public var hasNonDefaultAdvancedOptions: Bool {
+        dropout != .none || colorEnhance != .none || descreening || punchHoleRemoval
+            || edgeFill != .none || hasToneCurve || blankSensitivity != .standard || bwThreshold != 128
+    }
+
+    /// True when the current options match the recommended sensible defaults for `mode`.
+    public func isRecommendedDefault(for mode: ProcessingPipelineMode) -> Bool {
+        self == Self.defaults(for: mode)
+    }
+
     /// True when the option set needs the Mac pipeline (i.e. the zero-decode hardware JPEG fast path can't be used).
     public var requiresMacProcessing: Bool {
         backgroundRemoval != .off || textEnhancement != .off || hasToneCurve || hasChannelMix

@@ -2,23 +2,34 @@ import SwiftUI
 import AppKit
 import DS785WCore
 
-// MARK: - Image Optimization Card (Epson Scan 2 options, compact)
+// MARK: - Image Optimization Card (Epson Scan 2 parity + Sensible Defaults + Reactive Typography)
 
 struct ImageOptionsCard: View {
     @ObservedObject var vm: StudioViewModel
+    @Environment(\.uiScale) private var ui
     @State private var showAdvanced: Bool
 
-    init(vm: StudioViewModel, initialShowAdvanced: Bool = true) {
+    init(vm: StudioViewModel, initialShowAdvanced: Bool? = nil) {
         self.vm = vm
-        _showAdvanced = State(initialValue: initialShowAdvanced)
+        let expanded = initialShowAdvanced ?? vm.adjustments.hasNonDefaultAdvancedOptions
+        _showAdvanced = State(initialValue: expanded)
     }
 
     private var adj: ImageAdjustments { vm.adjustments }
     private var grayOutput: Bool { vm.outputColorMode == .grayscale8 || vm.outputColorMode == .mono1 }
-    private var isFastMode: Bool { vm.workingPreset.scanParameters.pipelineMode == .scannerHardware }
+    private var pipelineMode: ProcessingPipelineMode { vm.workingPreset.scanParameters.pipelineMode }
+    private var isFastMode: Bool { pipelineMode == .scannerHardware }
 
     var body: some View {
         InspectorCard(title: "이미지 최적화") {
+            Button("권장 기본값") {
+                vm.resetImageOptionsToSensibleDefault()
+            }
+            .buttonStyle(.link)
+            .font(.system(size: ui.badgeSize, weight: .medium))
+            .disabled(adj.isRecommendedDefault(for: pipelineMode))
+            .help("현재 스캔 모드의 권장 기본 옵션으로 되돌립니다")
+        } content: {
             DocumentTypeChips(vm: vm)
 
             BeforeAfterStrip(vm: vm)
@@ -42,12 +53,12 @@ struct ImageOptionsCard: View {
             }
             .help("용지: 용지 네 변 기준으로 바로잡기 · 용지+내용: 글줄 기준까지 함께 보정")
 
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Text("자동 회전")
-                    .font(.callout)
-                    .frame(width: 84, alignment: .leading)
+                    .font(.system(size: ui.labelSize))
+                    .frame(width: ui.labelColumnWidth, alignment: .leading)
                 Text("글자 방향을 보고 90°·180° 돌림")
-                    .font(.caption)
+                    .font(.system(size: ui.secondarySize))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -57,12 +68,13 @@ struct ImageOptionsCard: View {
                 ))
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .controlSize(.small)
+                .controlSize(.regular)
             }
+            .frame(minHeight: ui.rowMinHeight)
             .help("거꾸로 넣은 장이나 가로로 인쇄된 페이지를 바로 세웁니다. 글자가 거의 없는 면은 돌리지 않습니다.")
 
             DisclosureGroup(isExpanded: $showAdvanced) {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: ui.cardSpacing) {
                     OptionPickerRow(vm: vm, label: "색 제거", compare: .dropout,
                                     selection: adj.dropout, values: ImageAdjustments.ColorChannel.allCases,
                                     title: { $0.displayName }) { v in
@@ -77,16 +89,16 @@ struct ImageOptionsCard: View {
                     .disabled(!grayOutput)
                     if !grayOutput {
                         Text("색 제거·색 강조는 색상을 '회색조' 또는 '흑백'으로 선택했을 때 사용할 수 있습니다.")
-                            .font(.caption2)
+                            .font(.system(size: ui.badgeSize))
                             .foregroundStyle(.secondary)
                     }
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 10) {
                         Text("망점 제거")
-                            .font(.callout)
-                            .frame(width: 84, alignment: .leading)
+                            .font(.system(size: ui.labelSize))
+                            .frame(width: ui.labelColumnWidth, alignment: .leading)
                         Text("인쇄 사진의 물결무늬(모아레) 제거")
-                            .font(.caption)
+                            .font(.system(size: ui.secondarySize))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
@@ -97,15 +109,16 @@ struct ImageOptionsCard: View {
                         ))
                         .labelsHidden()
                         .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .controlSize(.regular)
                     }
+                    .frame(minHeight: ui.rowMinHeight)
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 10) {
                         Text("펀치 구멍")
-                            .font(.callout)
-                            .frame(width: 84, alignment: .leading)
+                            .font(.system(size: ui.labelSize))
+                            .frame(width: ui.labelColumnWidth, alignment: .leading)
                         Text("가장자리 펀치 구멍을 종이색으로 메움")
-                            .font(.caption)
+                            .font(.system(size: ui.secondarySize))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
@@ -116,8 +129,9 @@ struct ImageOptionsCard: View {
                         ))
                         .labelsHidden()
                         .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .controlSize(.regular)
                     }
+                    .frame(minHeight: ui.rowMinHeight)
 
                     OptionPickerRow(vm: vm, label: "가장자리 채우기", compare: .edgeFill,
                                     selection: adj.edgeFill, values: ImageAdjustments.EdgeFill.allCases,
@@ -127,11 +141,11 @@ struct ImageOptionsCard: View {
                     if adj.edgeFill != .none {
                         HStack {
                             Text("채우기 폭")
-                                .font(.callout)
-                                .frame(width: 84, alignment: .leading)
+                                .font(.system(size: ui.labelSize))
+                                .frame(width: ui.labelColumnWidth, alignment: .leading)
                             Spacer()
                             Text(String(format: "%.0f mm", adj.edgeFillMm))
-                                .font(.callout.monospacedDigit())
+                                .font(.system(size: ui.labelSize).monospacedDigit())
                                 .foregroundStyle(.secondary)
                             Stepper("", value: Binding(
                                 get: { adj.edgeFillMm },
@@ -168,15 +182,25 @@ struct ImageOptionsCard: View {
                     Divider()
                     ToneSliders(vm: vm)
                 }
-                .padding(.top, 8)
+                .padding(.top, 10)
             } label: {
-                Text("고급 옵션 (색 제거·망점·펀치 구멍·가장자리·밝기/대비)")
-                    .font(.callout)
+                HStack(spacing: 6) {
+                    Text("고급 옵션 (색 제거·망점·펀치 구멍·가장자리·밝기/대비)")
+                        .font(.system(size: ui.labelSize, weight: .medium))
+                    if adj.hasNonDefaultAdvancedOptions {
+                        Text("적용 중")
+                            .font(.system(size: ui.badgeSize, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+            }
+            .onChange(of: adj.hasNonDefaultAdvancedOptions) { active in
+                if active { showAdvanced = true }
             }
 
             if isFastMode && adj.requiresMacProcessing {
                 Label("고속 모드: 선택한 보정은 Mac에서 처리됩니다 (페이지당 약 0.05~0.2초 추가).", systemImage: "info.circle")
-                    .font(.caption2)
+                    .font(.system(size: ui.badgeSize))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -188,26 +212,33 @@ struct ImageOptionsCard: View {
 
 struct DocumentTypeChips: View {
     @ObservedObject var vm: StudioViewModel
+    @Environment(\.uiScale) private var ui
     private let types: [ImageAdjustments.DocumentType] = [.original, .text, .mixed, .photo, .form]
 
+    private var recommendedType: ImageAdjustments.DocumentType {
+        vm.workingPreset.scanParameters.pipelineMode == .scannerHardware ? .original : .text
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
                 ForEach(types, id: \.self) { type in
                     let selected = vm.adjustments.documentType == type
+                    let isRecommended = (type == recommendedType)
                     Button {
                         vm.applyDocumentType(type)
                     } label: {
-                        Text(type.displayName)
-                            .font(.caption.weight(selected ? .semibold : .regular))
+                        Text(isRecommended ? "\(type.displayName)·권장" : type.displayName)
+                            .font(.system(size: ui.secondarySize, weight: selected ? .semibold : .regular))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.82)
                             .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
+                            .padding(.vertical, max(7, (7 * ui.scale).rounded()))
                             .frame(maxWidth: .infinity)
                             .foregroundStyle(selected ? Color.white : Color.primary)
                             .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(selected ? Color.accentColor : Color.secondary.opacity(0.12))
+                                RoundedRectangle(cornerRadius: 7)
+                                    .fill(selected ? Color.accentColor : Color.secondary.opacity(0.14))
                             )
                     }
                     .buttonStyle(.plain)
@@ -215,7 +246,7 @@ struct DocumentTypeChips: View {
                 }
             }
             Text(vm.adjustments.documentType.summary)
-                .font(.caption)
+                .font(.system(size: ui.secondarySize))
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
         }
@@ -226,6 +257,7 @@ struct DocumentTypeChips: View {
 
 struct BeforeAfterStrip: View {
     @ObservedObject var vm: StudioViewModel
+    @Environment(\.uiScale) private var ui
 
     private var aspectRatio: CGFloat {
         guard let rect = vm.previewFocus.canonicalRect else {
@@ -235,10 +267,10 @@ struct BeforeAfterStrip: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
                 Text("예시 원고 전/후 비교")
-                    .font(.caption.weight(.medium))
+                    .font(.system(size: ui.secondarySize, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 4)
                 Picker("", selection: $vm.previewFocus) {
@@ -248,17 +280,17 @@ struct BeforeAfterStrip: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .controlSize(.mini)
-                .frame(maxWidth: 255)
+                .controlSize(.regular)
+                .frame(maxWidth: max(260, (280 * ui.scale).rounded()))
                 Button("크게 보기") { vm.showPreviewSheet = true }
                     .buttonStyle(.link)
-                    .font(.caption)
+                    .font(.system(size: ui.secondarySize, weight: .medium))
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 previewTile(vm.previewBefore, caption: "전 · 센서 원본", showWhiteFrame: true)
                 Image(systemName: "arrow.right")
-                    .font(.caption)
+                    .font(.system(size: ui.labelSize, weight: .semibold))
                     .foregroundStyle(.secondary)
                 previewTile(vm.previewAfter, caption: "후 · 현재 설정", showWhiteFrame: true)
             }
@@ -270,14 +302,14 @@ struct BeforeAfterStrip: View {
             }
 
             Text("흰 테두리 = 순백(#FFFFFF) 기준 · 실제 스캔 엔진으로 측정한 전/후 변화량")
-                .font(.caption2)
+                .font(.system(size: ui.badgeSize))
                 .foregroundStyle(.tertiary)
         }
     }
 
     private func previewTile(_ image: CGImage?, caption: String, showWhiteFrame: Bool) -> some View {
         let cropped = image.map { OptionPreviewRenderer.crop($0, focus: vm.previewFocus) }
-        return VStack(spacing: 3) {
+        return VStack(spacing: 4) {
             Group {
                 if let cropped {
                     Image(decorative: cropped, scale: 1)
@@ -286,21 +318,21 @@ struct BeforeAfterStrip: View {
                         .aspectRatio(contentMode: .fit)
                         .padding(showWhiteFrame ? 3 : 0)
                         .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 4)
+                            RoundedRectangle(cornerRadius: 5)
                                 .strokeBorder(showWhiteFrame ? Color.white : Color.secondary.opacity(0.25), lineWidth: showWhiteFrame ? 2 : 1)
                         )
                 } else {
-                    RoundedRectangle(cornerRadius: 4)
+                    RoundedRectangle(cornerRadius: 5)
                         .fill(Color.secondary.opacity(0.1))
                         .aspectRatio(aspectRatio, contentMode: .fit)
                         .overlay(ProgressView().controlSize(.small))
                 }
             }
-            .frame(maxHeight: 164)
+            .frame(maxHeight: ui.previewMaxHeight)
             Text(caption)
-                .font(.caption2)
+                .font(.system(size: ui.badgeSize))
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
@@ -308,20 +340,21 @@ struct BeforeAfterStrip: View {
 }
 
 struct PreviewMetricBadgeRow: View {
+    @Environment(\.uiScale) private var ui
     let badges: [String]
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 ForEach(badges, id: \.self) { badge in
                     Text(badge)
-                        .font(.caption2.monospacedDigit())
+                        .font(.system(size: ui.badgeSize, weight: .medium).monospacedDigit())
                         .foregroundStyle(.primary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
                         .background(
                             Capsule()
-                                .fill(Color.secondary.opacity(0.14))
+                                .fill(Color.secondary.opacity(0.15))
                         )
                 }
             }
@@ -334,44 +367,50 @@ struct LargePreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 10) {
-                Text("전/후 비교 · \(vm.adjustments.documentType.displayName)")
-                    .font(.headline)
-                Spacer()
-                Picker("보기 영역", selection: $vm.previewFocus) {
-                    ForEach(PreviewFocusRegion.allCases) { region in
-                        Text(region.displayName).tag(region)
+        GeometryReader { geo in
+            let s = UIScaleMetrics(width: geo.size.width, height: geo.size.height)
+            VStack(spacing: 14) {
+                HStack(spacing: 12) {
+                    Text("전/후 비교 · \(vm.adjustments.documentType.displayName)")
+                        .font(.system(size: s.modeTitleSize, weight: .semibold))
+                    Spacer()
+                    Picker("보기 영역", selection: $vm.previewFocus) {
+                        ForEach(PreviewFocusRegion.allCases) { region in
+                            Text(region.displayName).tag(region)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.regular)
+                    .frame(width: 340)
+                    Button("닫기") { dismiss() }
+                        .controlSize(.large)
+                        .keyboardShortcut(.cancelAction)
+                }
+                HStack(spacing: 16) {
+                    large(vm.previewBefore, "전 · 센서 원본", scale: s)
+                    large(vm.previewAfter, "후 · 현재 설정", scale: s)
+                }
+                if let m = vm.previewMetrics {
+                    HStack(spacing: 12) {
+                        metricCard("종이 밝기", "\(m.beforePaperLuma) → \(m.afterPaperLuma)", detail: m.paperToneStatus, scale: s)
+                        metricCard("뒷면 비침", m.bleedReductionPercent >= 5 ? "-\(m.bleedReductionPercent)%" : "변화 적음", detail: "이면 글자 대비 감소율", scale: s)
+                        metricCard("글자 윤곽", "\(m.textContrastChangePercent >= 0 ? "+" : "")\(m.textContrastChangePercent)%", detail: "문자 경계 선명도 변화", scale: s)
+                        metricCard("회색 도표 음영", m.colorMode == .mono1 ? "1비트 이진화" : (m.diagramBoxDelta >= 8 ? "유지 (명암차 \(m.diagramBoxDelta))" : "밝게 정리됨"), detail: "교재 회색 박스 보존 여부", scale: s)
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 280)
-                Button("닫기") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                Text("흰색 외곽 테두리는 순백(#FFFFFF) 기준선입니다. 1:1 확대 보기에서 글자 선명도·뒷면 비침·회색 도표·망점 변화를 픽셀 단위로 확인할 수 있습니다.")
+                    .font(.system(size: s.secondarySize))
+                    .foregroundStyle(.secondary)
             }
-            HStack(spacing: 14) {
-                large(vm.previewBefore, "전 · 센서 원본")
-                large(vm.previewAfter, "후 · 현재 설정")
-            }
-            if let m = vm.previewMetrics {
-                HStack(spacing: 12) {
-                    metricCard("종이 밝기", "\(m.beforePaperLuma) → \(m.afterPaperLuma)", detail: m.paperToneStatus)
-                    metricCard("뒷면 비침", m.bleedReductionPercent >= 5 ? "-\(m.bleedReductionPercent)%" : "변화 적음", detail: "이면 글자 대비 감소율")
-                    metricCard("글자 윤곽", "\(m.textContrastChangePercent >= 0 ? "+" : "")\(m.textContrastChangePercent)%", detail: "문자 경계 선명도 변화")
-                    metricCard("회색 도표 음영", m.colorMode == .mono1 ? "1비트 이진화" : (m.diagramBoxDelta >= 8 ? "유지 (명암차 \(m.diagramBoxDelta))" : "밝게 정리됨"), detail: "교재 회색 박스 보존 여부")
-                }
-            }
-            Text("흰색 외곽 테두리는 순백(#FFFFFF) 기준선입니다. 1:1 확대 보기에서 글자 선명도·뒷면 비침·회색 도표·망점 변화를 픽셀 단위로 확인할 수 있습니다.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            .padding(20)
+            .frame(width: geo.size.width, height: geo.size.height)
         }
-        .padding(18)
-        .frame(width: 1180, height: 620)
+        .frame(minWidth: 980, idealWidth: 1240, minHeight: 620, idealHeight: 700)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private func large(_ image: CGImage?, _ caption: String) -> some View {
+    private func large(_ image: CGImage?, _ caption: String, scale s: UIScaleMetrics) -> some View {
         let cropped = image.map { OptionPreviewRenderer.crop($0, focus: vm.previewFocus) }
         return VStack(spacing: 6) {
             Group {
@@ -387,21 +426,23 @@ struct LargePreviewSheet: View {
                     ProgressView()
                 }
             }
-            Text(caption).font(.callout).foregroundStyle(.secondary)
+            Text(caption)
+                .font(.system(size: s.labelSize))
+                .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func metricCard(_ title: String, _ value: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption2).foregroundStyle(.secondary)
-            Text(value).font(.callout.weight(.semibold).monospacedDigit())
-            Text(detail).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+    private func metricCard(_ title: String, _ value: String, detail: String, scale s: UIScaleMetrics) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.system(size: s.badgeSize)).foregroundStyle(.secondary)
+            Text(value).font(.system(size: s.labelSize, weight: .semibold).monospacedDigit())
+            Text(detail).font(.system(size: s.badgeSize)).foregroundStyle(.tertiary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.secondary.opacity(0.10)))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.11)))
     }
 }
 
@@ -409,6 +450,7 @@ struct LargePreviewSheet: View {
 
 struct OptionPickerRow<Value: Hashable>: View {
     @ObservedObject var vm: StudioViewModel
+    @Environment(\.uiScale) private var ui
     let label: String
     let compare: CompareKind?
     let selection: Value
@@ -417,25 +459,27 @@ struct OptionPickerRow<Value: Hashable>: View {
     let onSelect: (Value) -> Void
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Text(label)
-                .font(.callout)
+                .font(.system(size: ui.labelSize))
                 .lineLimit(1)
-                .frame(width: 84, alignment: .leading)
+                .minimumScaleFactor(0.85)
+                .frame(width: ui.labelColumnWidth, alignment: .leading)
             Picker("", selection: Binding(get: { selection }, set: { onSelect($0) })) {
                 ForEach(values, id: \.self) { v in
                     Text(title(v)).tag(v)
                 }
             }
             .pickerStyle(.segmented)
+            .controlSize(ui.primaryControlSize)
             .labelsHidden()
             if let compare {
                 CompareButton(vm: vm, kind: compare)
             } else {
-                Color.clear.frame(width: 22, height: 1)
+                Color.clear.frame(width: 26, height: 1)
             }
         }
-        .frame(minHeight: 24)
+        .frame(minHeight: ui.rowMinHeight)
     }
 }
 
@@ -551,6 +595,7 @@ enum CompareKind: String, Identifiable {
 
 struct CompareButton: View {
     @ObservedObject var vm: StudioViewModel
+    @Environment(\.uiScale) private var ui
     let kind: CompareKind
     @State private var show = false
 
@@ -559,10 +604,10 @@ struct CompareButton: View {
             show = true
         } label: {
             Image(systemName: "eye")
-                .font(.caption)
+                .font(.system(size: ui.secondarySize))
         }
         .buttonStyle(.borderless)
-        .frame(width: 22)
+        .frame(width: 26)
         .help("\(kind.title): 값별 전/후 비교")
         .popover(isPresented: $show, arrowEdge: .trailing) {
             OptionComparePopover(vm: vm, kind: kind, dismiss: { show = false })
@@ -572,6 +617,7 @@ struct CompareButton: View {
 
 struct OptionComparePopover: View {
     @ObservedObject var vm: StudioViewModel
+    @Environment(\.uiScale) private var ui
     let kind: CompareKind
     let dismiss: () -> Void
     @State private var variants: [(image: CGImage, metrics: OptionPreviewMetrics)] = []
@@ -586,9 +632,9 @@ struct OptionComparePopover: View {
 
     var body: some View {
         let candidates = kind.candidates(from: vm.adjustments)
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(kind.title).font(.headline)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Text(kind.title).font(.system(size: ui.modeTitleSize, weight: .semibold))
                 Spacer()
                 Picker("영역", selection: $focus) {
                     ForEach(PreviewFocusRegion.allCases) { r in
@@ -597,14 +643,14 @@ struct OptionComparePopover: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .controlSize(.mini)
-                .frame(width: 245)
+                .controlSize(.regular)
+                .frame(width: 280)
             }
             Text(kind.explanation)
-                .font(.caption)
+                .font(.system(size: ui.secondarySize))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
                 ForEach(Array(candidates.enumerated()), id: \.offset) { idx, item in
                     let isCurrent = item.1.normalizedForCompare == vm.adjustments.normalizedForCompare
                     let variant = idx < variants.count ? variants[idx] : nil
@@ -613,41 +659,44 @@ struct OptionComparePopover: View {
                         vm.updateAdjustments { $0 = item.1 }
                         dismiss()
                     } label: {
-                        VStack(spacing: 4) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 5).fill(Color.white)
+                        VStack(spacing: 6) {
+                            Group {
                                 if let cropped {
                                     Image(decorative: cropped, scale: 1)
                                         .resizable()
                                         .interpolation(focus == .fullPage ? .high : .none)
                                         .aspectRatio(contentMode: .fit)
                                         .padding(3)
+                                        .background(Color.white)
+                                        .clipShape(RoundedRectangle(cornerRadius: 5))
                                 } else {
-                                    ProgressView().controlSize(.small)
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .fill(Color.secondary.opacity(0.1))
+                                        .overlay(ProgressView().controlSize(.small))
                                 }
                             }
-                            .frame(width: 240, height: 162)
+                            .frame(width: 260, height: 176)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 5)
                                     .stroke(isCurrent ? Color.accentColor : Color.white, lineWidth: isCurrent ? 2.5 : 1.5)
                             )
                             Text(isCurrent ? "\(item.0) · 현재" : item.0)
-                                .font(.callout.weight(isCurrent ? .semibold : .regular))
+                                .font(.system(size: ui.labelSize, weight: isCurrent ? .semibold : .regular))
                             Text(kind.levelHint(label: item.0, metrics: variant?.metrics))
-                                .font(.caption2.monospacedDigit())
+                                .font(.system(size: ui.badgeSize).monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
-                                .frame(width: 236)
+                                .frame(width: 256)
                         }
                     }
                     .buttonStyle(.plain)
                 }
             }
             Text("흰 테두리 = 순백(#FFFFFF) 기준 · 이미지를 누르면 해당 값으로 적용됩니다.")
-                .font(.caption2)
+                .font(.system(size: ui.badgeSize))
                 .foregroundStyle(.tertiary)
         }
-        .padding(14)
+        .padding(16)
         .task {
             variants = await vm.renderVariants(candidates.map(\.1))
         }
@@ -667,39 +716,42 @@ private extension ImageAdjustments {
 
 /// Compact slider row without tick marks (values are rounded in the binding).
 struct PlainSliderRow: View {
+    @Environment(\.uiScale) private var ui
     let label: String
     let valueText: String
     @Binding var value: Double
     let range: ClosedRange<Double>
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Text(label)
-                .font(.callout)
-                .frame(width: 84, alignment: .leading)
+                .font(.system(size: ui.labelSize))
+                .frame(width: ui.labelColumnWidth, alignment: .leading)
             Slider(value: $value, in: range)
                 .labelsHidden()
-                .controlSize(.small)
+                .controlSize(.regular)
             Text(valueText)
-                .font(.caption.monospacedDigit())
+                .font(.system(size: ui.secondarySize).monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(width: 34, alignment: .trailing)
+                .frame(width: 44, alignment: .trailing)
         }
+        .frame(minHeight: ui.rowMinHeight)
     }
 }
 
 struct ToneSliders: View {
     @ObservedObject var vm: StudioViewModel
+    @Environment(\.uiScale) private var ui
 
     var body: some View {
         let adj = vm.adjustments
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: ui.cardSpacing) {
             HStack {
                 Text("밝기 · 대비 · 감마")
-                    .font(.callout.weight(.medium))
+                    .font(.system(size: ui.labelSize, weight: .semibold))
                 Spacer()
                 Button("초기화") { vm.resetToneAdjustments() }
-                    .controlSize(.small)
+                    .controlSize(.regular)
                     .disabled(!adj.hasToneCurve)
             }
             PlainSliderRow(
@@ -721,7 +773,7 @@ struct ToneSliders: View {
                 range: 0.5...2.5
             )
             Text("위 '전/후' 미리보기에 바로 반영됩니다.")
-                .font(.caption2)
+                .font(.system(size: ui.badgeSize))
                 .foregroundStyle(.tertiary)
         }
     }

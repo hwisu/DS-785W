@@ -665,7 +665,8 @@ public final class VisionProPipeline: @unchecked Sendable {
             directory: outDir,
             baseName: baseFilename,
             format: routing.format,
-            pdfJPEGQuality: options.pdfJPEGCompressionQuality
+            pdfJPEGQuality: options.pdfJPEGCompressionQuality,
+            explicitOutputFilePath: routing.explicitOutputFilePath
         )
 
         var combinedPreview = ""
@@ -2397,11 +2398,23 @@ public final class VisionProPipeline: @unchecked Sendable {
         directory: URL,
         baseName: String,
         format: OutputFileFormat,
-        pdfJPEGQuality: Double
+        pdfJPEGQuality: Double,
+        explicitOutputFilePath: String? = nil
     ) throws -> [URL] {
         switch format {
         case .searchablePDF:
-            let targetURL = Self.uniqueFileURL(directory: directory, baseName: baseName, ext: "pdf")
+            let targetURL: URL
+            if let explicit = explicitOutputFilePath, !explicit.isEmpty {
+                let expanded = (explicit as NSString).expandingTildeInPath
+                let explicitURL = URL(fileURLWithPath: expanded)
+                try FileManager.default.createDirectory(
+                    at: explicitURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                targetURL = explicitURL
+            } else {
+                targetURL = Self.uniqueFileURL(directory: directory, baseName: baseName, ext: "pdf")
+            }
             try Self.writeSearchablePDF(pages: pages, to: targetURL, jpegQuality: pdfJPEGQuality)
             return [targetURL]
 

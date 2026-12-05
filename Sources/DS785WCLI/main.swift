@@ -4,36 +4,7 @@ import ImageIO
 import Vision
 import DS785WCore
 
-struct CLIOptions {
-    var command: String = "help"
-    var positional: [String] = []
-    var flags: Set<String> = []
-    var values: [String: String] = [:]
-
-    static func parse(_ args: [String]) -> CLIOptions {
-        var opts = CLIOptions()
-        guard args.count > 1 else { return opts }
-        opts.command = args[1]
-        var i = 2
-        while i < args.count {
-            let arg = args[i]
-            if arg.hasPrefix("--") {
-                let key = String(arg.dropFirst(2))
-                if i + 1 < args.count, !args[i + 1].hasPrefix("--") {
-                    opts.values[key] = args[i + 1]
-                    i += 2
-                } else {
-                    opts.flags.insert(key)
-                    i += 1
-                }
-            } else {
-                opts.positional.append(arg)
-                i += 1
-            }
-        }
-        return opts
-    }
-
+extension CLIArguments {
     func targetOverride() async throws -> ScannerConnectionTarget? {
         if flags.contains("usb") {
             guard let usb = HybridDiscovery.discoverUSB().first else {
@@ -62,35 +33,59 @@ struct CLIOptions {
 
 func printUsage() {
     print("""
-    ds785w — Epson WorkForce DS-785W (ES02C2) Pro Controller & Vision OCR CLI
-    공식 Epson Scan 2 / Document Capture와 100% 호환·공존하는 하드웨어 제어 도구
+    ds785w \(DS785WCLIVersion.current) — Epson WorkForce DS-785W 독립형 macOS 스캔 & Vision OCR CLI
+    Epson Scan 2나 제조사 드라이버 없이 USB(IOKit) · Wi-Fi(ESC/I-2 · eSCL)로 바로 스캔합니다.
 
-    사용법:
-      ds785w doctor [--json]                         로컬 엡손 드라이버·프레임워크·해상도/JPEG 테이블·Vision OCR 상태 점검
-      ds785w discover [--ip <IP>]                    USB(0x04B8:0x01A3) 및 Wi-Fi(Bonjour/eSCL) 스캐너 탐색
-      ds785w status [--usb | --wifi | --ip <IP>]     실시간 기기 상태·롤러 수명·잼 카운터·전원/기구 보정치 조회
-      ds785w caps [--hidden] [--live] [--usb]        159개 ESCI2Scanner 하드웨어 레지스터 목록 또는 실기기 전체 덤프
-      ds785w get <key> [--usb | --ip <IP>]           특정 ESCI2Scanner 레지스터 현재값/기본값/지원범위 조회
-      ds785w set <key> <int> [--maintenance] [--usb] 특정 ESCI2Scanner 레지스터 값 변경
-      ds785w tune [옵션] [--usb | --ip <IP>]         기구 오프셋(상단/이송배율) 및 절전·자동꺼짐·자동부팅 일괄 튜닝
-      ds785w clean | calibrate [--usb | --ip <IP>]   하드웨어 클리닝 또는 CIS 센서 캘리브레이션 실행
-      ds785w presets                                 저장된 스캔 프리셋 및 본체 버튼(1~30) 매핑 목록 출력
-      ds785w scan [preset-id] [옵션]                 커스텀 파라미터 스캔 + 후처리 + 한국어 Vision OCR PDF 생성
-      ds785w ocr <이미지파일...> [--out <폴더>]      기존 이미지 파일들에 보정 + 한국어 Vision OCR 검색 PDF 변환 적용
-      ds785w watch [--ip <IP>] [--auto-scan]         용지 투입 감지(무점유 eSCL) 및 본체 버튼 이벤트 대기 데몬
+    빠른 사용법 (Sensible Defaults):
+      ds785w scan                                    기본값 스캔 (300 dpi 양면 컬러 · 빈 면 제거 · 한/영 OCR PDF)
+      ds785w fast [-o ~/Desktop/doc.pdf]             300 dpi 고속 스캔 단축 명령
+      ds785w hq   [-o ~/Desktop/book.pdf]            1200 dpi 고급 스캔 (순백 배경·글자 보정·OCR)
+      ds785w convert <파일.pdf|이미지...> [-o out.pdf] 기존 PDF·이미지에 보정 + 한/영 검색 PDF 변환
 
-    연결 및 scan 옵션:
-      --usb                 USB 케이블 직접 연결 강제 지정 (Epson Scanner Monitor 점유 자동 조율)
-      --wifi                Wi-Fi 네트워크 연결 강제 지정
-      --ip <주소>           특정 스캐너 Wi-Fi IP 지정
-      --dpi <50..1200>      해상도 지정 (광학 75~600dpi, 1200dpi는 600RAW→업스케일)
-      --mac-isp / --hw-isp  Mac 직접 현상(스캐너 후처리 끔, 기본값) 또는 스캐너 내장 고속 처리
-      --raw                 무압축 센서 원본(Lossless RAW) 모드로 강제 전환
-      --jpeg-quality <1-100> 하드웨어 JPEG 품질 강제 지정 (공식 300dpi=80 제한 우회)
-      --simplex / --duplex  단면 또는 양면 강제 지정
-      --escl                eSCL 표준 드라이버리스 스트림으로 스캔
-      --out <폴더경로>      저장 폴더 경로 덮어쓰기
+    주요 명령어:
+      scan [fast|hq|<preset-id>] [옵션]              스캔 실행 + 후처리 + 검색 가능 PDF 생성
+      fast [옵션] / hq [옵션]                         300 dpi 고속 / 1200 dpi 고급 바로 스캔
+      convert | ocr <파일...> [옵션]                  기존 이미지(PNG/JPG/TIFF)·PDF 보정 및 OCR 변환
+      discover [--ip <IP>] [--json]                  USB(0x04B8:0x01A3) 및 Wi-Fi 스캐너 탐색
+      status [--usb | --wifi | --ip <IP>] [--json]   기기 상태·롤러 수명·잼 카운터·전원/기구 오프셋 조회
+      presets [--json]                               저장된 스캔 프리셋 목록 출력
+      doctor [--json]                                독립 드라이버·Vision OCR·환경 진단
+      tune [옵션] [--usb | --ip <IP>]                기구 오프셋(--top-front 등) 및 절전(--sleep/--power-off) 설정
+      clean | calibrate [--usb | --ip <IP>]          하드웨어 롤러 클리닝 / CIS 센서 캘리브레이션
+      caps [--hidden] [--live] [--usb]               하드웨어 레지스터 목록 또는 실기기 기능 덤프
+      get <key> / set <key> <int> [--maintenance]    특정 ESC/I-2 레지스터 읽기/쓰기
+      watch [--ip <IP>] [--auto-scan]                용지 감지 및 본체 버튼 감시
+      --version, -v / --help, -h                     버전 / 도움말 출력
+
+    스캔 · 보정 옵션:
+      -o, --out <폴더 또는 .pdf 파일>                저장 폴더 또는 정확한 출력 PDF 파일 경로 지정
+      -m, --mode <fast|hq>                           스캔 모드 선택 (fast=300dpi 고속, hq=1200dpi 고급)
+      -d, --dpi <50..1200>                           해상도 지정 (광학 75~600, 1200은 600 RAW→업스케일)
+      -c, --color <color|gray|bw>                    색상 (컬러 / 회색조 / 1비트 흑백)
+      --duplex / --simplex                           양면(기본값) / 단면
+      --doc-type <original|text|mixed|photo|form>    문서 프리셋 한 번에 적용
+      --bg-removal <off|standard|high>               배경 제거 (표준: 회색 도표·컬러 배너 보존)
+      --text-enhance <off|standard|high>             텍스트 윤곽 선명화
+      --deskew <off|paper|content>                   기울기 보정 (용지 / 용지+내용)
+      --auto-rotate / --no-auto-rotate               글자 방향 보고 90°·180° 자동 회전
+      --punch-holes / --descreen                     펀치 구멍 복원 / 인쇄 망점 제거
+      --dropout <none|red|green|blue>                특정 색 제거 (자동 회색조 전환)
+      --enhance-color <none|red|green|blue>          특정 색 진하게 강조 (회색조/흑백)
+      --edge-fill <none|white|black> [--edge-mm 3]   가장자리 채우기
+      --ocr / --no-ocr                               Apple Vision 한/영 검색 텍스트 레이어 (기본 켬)
+      --skip-blank / --keep-blank                    빈 뒷면 자동 제거 (기본 켬)
+      --blank-sensitivity <low|standard|high>        빈 페이지 감도
+      --bw-threshold <0..255>                        흑백 임계값 (기본 128)
+      --brightness <-100..100> --contrast <-100..100> --gamma <0.5..2.5>
+      --usb | --wifi | --ip <주소> | --escl          연결 방식 지정
+      --open / --no-open                             완료 후 Finder에서 열기 (CLI 기본 끔)
+      -j, --json / -q, --quiet                       JSON 출력 / 진행 로그 생략
     """)
+}
+
+func printJSON(_ object: Any) throws {
+    let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+    print(String(decoding: data, as: UTF8.self))
 }
 
 func runDoctor(json: Bool) throws {
@@ -103,6 +98,7 @@ func runDoctor(json: Bool) throws {
 
     if json {
         let payload: [String: Any] = [
+            "cliVersion": DS785WCLIVersion.current,
             "modelName": report.modelName,
             "internalModelID": report.internalModelID,
             "vendorID": report.vendorIDHex,
@@ -116,12 +112,11 @@ func runDoctor(json: Bool) throws {
             "officialJpegQualityByDPI": report.officialJpegQualityByDPI,
             "visionKoreanOCRSupported": ocrLangs.contains("ko-KR")
         ]
-        let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
-        print(String(decoding: data, as: UTF8.self))
+        try printJSON(payload)
         return
     }
 
-    print("=== Epson DS-785W (\(report.internalModelID)) 로컬 Mac 환경 정밀 진단 ===")
+    print("=== Epson DS-785W (\(report.internalModelID)) 로컬 Mac 환경 진단 (ds785w \(DS785WCLIVersion.current)) ===")
     print("• 기기 식별자      : \(report.modelName) (VID \(report.vendorIDHex) / PID \(report.productIDHex))")
     print("• 내장 단독 드라이버: 활성 (네이티브 ESC/I-2 + IOKit USB + TCP 1865 + eSCL, Epson 프로그램 불필요)")
     if !loadedFW.isEmpty {
@@ -129,34 +124,36 @@ func runDoctor(json: Bool) throws {
     }
     print("• ESCI2 제어 키    : 총 \(allKeys.count)개 프로퍼티 (우선순위 키 \(priorKeys.count)개 확인)")
     print("• 지원 해상도      : 광학 네이티브 \(report.opticalResolutions.map(String.init).joined(separator: ", ")) dpi + 1200 dpi (업스케일)")
-    print("• 공식 JPEG 테이블 : \(report.officialJpegQualityByDPI.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: ", "))  <-- ds785w에서는 96~100 또는 무압축 RAW로 개선")
-    print("• 본체 버튼 슬롯   : Push Scan \(report.pushScanButtonCount)개 (기본 대상: \(report.pushScanDefaultTarget))")
     print("• Apple Vision OCR : 한국어(ko-KR)=\(ocrLangs.contains("ko-KR") ? "지원" : "미지원"), 영어(en-US)=\(ocrLangs.contains("en-US") ? "지원" : "미지원"), 일본어(ja-JP)=\(ocrLangs.contains("ja-JP") ? "지원" : "미지원")")
-    print("\n[설치된 구성요소 상태]")
-    for comp in report.components {
-        let mark = comp.exists ? "✓" : "✗"
-        let ver = comp.version.map { " (v\($0))" } ?? ""
-        print("  \(mark) \(comp.name)\(ver) — \(comp.path)")
-    }
 }
 
 @main
 struct DS785WCLIMain {
     static func main() async {
-        let opts = CLIOptions.parse(CommandLine.arguments)
+        let opts = CLIArguments.parse(CommandLine.arguments)
         let controller = DS785WController.shared
+        let jsonOut = opts.flags.contains("json")
+        let quiet = opts.flags.contains("quiet") || jsonOut
 
         do {
             switch opts.command {
+            case "version":
+                print("ds785w \(DS785WCLIVersion.current)")
+
             case "doctor", "driver-info":
-                try runDoctor(json: opts.flags.contains("json"))
+                try runDoctor(json: jsonOut)
 
             case "discover":
                 let targets = await HybridDiscovery.discoverAll(
                     timeoutSeconds: 2.2,
                     knownHost: opts.values["ip"]
                 )
-                if targets.isEmpty {
+                if jsonOut {
+                    let list: [[String: Any]] = targets.map { t in
+                        ["displayName": t.displayName, "isUSB": t.isUSB, "isNetwork": t.isNetwork]
+                    }
+                    try printJSON(["count": targets.count, "scanners": list])
+                } else if targets.isEmpty {
                     print("연결된 DS-785W를 찾지 못했습니다. 스캐너 전원을 켜거나 `--ip <주소>`를 지정해 보세요.")
                 } else {
                     print("발견된 DS-785W 스캐너 (\(targets.count)대):")
@@ -168,7 +165,7 @@ struct DS785WCLIMain {
             case "status":
                 let override = try await opts.targetOverride()
                 let (target, snap) = try await controller.fetchHealthSnapshot(target: override)
-                if opts.flags.contains("json") {
+                if jsonOut {
                     let enc = JSONEncoder()
                     enc.outputFormatting = [.prettyPrinted, .sortedKeys]
                     enc.dateEncodingStrategy = .iso8601
@@ -195,14 +192,13 @@ struct DS785WCLIMain {
                 if opts.flags.contains("live") {
                     let override = try await opts.targetOverride()
                     let live = try await controller.dumpAllCapabilities(target: override)
-                    let data = try JSONSerialization.data(withJSONObject: live, options: [.prettyPrinted, .sortedKeys])
-                    print(String(decoding: data, as: UTF8.self))
+                    try printJSON(live)
                 } else {
                     let hiddenOnly = opts.flags.contains("hidden")
                     let items = ESCI2Key.curatedCatalog.filter { !hiddenOnly || $0.hiddenInOfficialUI }
                     print("=== DS-785W 주요 하드웨어 레지스터 카탈로그 (\(items.count)개) ===")
                     for item in items {
-                        let badge = item.hiddenInOfficialUI ? "[공식UI 숨김]" : "[표준 확장]"
+                        let badge = item.hiddenInOfficialUI ? "[확장]" : "[표준]"
                         print("• \(item.key) \(badge) — \(item.title)")
                         print("    \(item.summary)")
                     }
@@ -214,7 +210,7 @@ struct DS785WCLIMain {
 
             case "get":
                 guard let key = opts.positional.first else {
-                    print("사용법: ds785w get <key> [--ip <IP>]")
+                    fputs("사용법: ds785w get <key> [--usb | --ip <IP>]\n", stderr)
                     Foundation.exit(1)
                 }
                 let override = try await opts.targetOverride()
@@ -226,7 +222,7 @@ struct DS785WCLIMain {
 
             case "set":
                 guard opts.positional.count >= 2, let val = Int(opts.positional[1]) else {
-                    print("사용법: ds785w set <key> <정수값> [--maintenance] [--ip <IP>]")
+                    fputs("사용법: ds785w set <key> <정수값> [--maintenance] [--usb | --ip <IP>]\n", stderr)
                     Foundation.exit(1)
                 }
                 let key = opts.positional[0]
@@ -280,94 +276,105 @@ struct DS785WCLIMain {
 
             case "presets":
                 let cfg = controller.store.load()
-                print("=== 등록된 스캔 프리셋 (\(cfg.presets.count)종) ===")
-                for p in cfg.presets {
-                    let btn = p.assignedButtonID.map { "버튼 #\($0)" } ?? "버튼 미지정"
-                    print("• [\(p.id)] \(p.name) (\(btn))")
-                    print("    \(p.summary)")
-                    print("    출력: \(p.outputRule.outputDirectory) / \(p.outputRule.format.rawValue)")
+                if jsonOut {
+                    let enc = JSONEncoder()
+                    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    let data = try enc.encode(cfg.presets)
+                    print(String(decoding: data, as: UTF8.self))
+                } else {
+                    print("=== 등록된 스캔 프리셋 (\(cfg.presets.count)종 · 기본: \(cfg.defaultPresetID)) ===")
+                    for p in cfg.presets {
+                        let btn = p.assignedButtonID.map { "버튼 #\($0)" } ?? "버튼 미지정"
+                        let ocr = p.postProcessing.enableVisionOCR ? "OCR 켬" : "OCR 끔"
+                        print("• [\(p.id)] \(p.name) (\(p.scanParameters.dpi) dpi, \(p.scanParameters.duplex ? "양면" : "단면"), \(ocr), \(btn))")
+                        print("    \(p.summary)")
+                        print("    저장 폴더: \(p.outputRule.outputDirectory)")
+                    }
                 }
 
-            case "scan":
+            case "scan", "fast", "hq":
                 let cfg = controller.store.load()
-                let presetID = opts.positional.first ?? cfg.defaultPresetID
-                guard var preset = cfg.presets.first(where: { $0.id == presetID }) else {
-                    print("프리셋을 찾을 수 없습니다: \(presetID). `ds785w presets`로 ID를 확인하세요.")
-                    Foundation.exit(1)
-                }
-                if let dpi = opts.values["dpi"].flatMap(Int.init) {
-                    preset.scanParameters.dpi = min(DS785WConstants.maxUpscaledResolution, max(DS785WConstants.minResolution, dpi))
-                }
-                if opts.flags.contains("mac-isp") {
-                    preset.scanParameters.pipelineMode = .macDirectISP
-                } else if opts.flags.contains("hw-isp") {
-                    preset.scanParameters.pipelineMode = .scannerHardware
-                }
-                if opts.flags.contains("raw") {
-                    preset.scanParameters.transferFormat = .rawLossless
-                }
-                if let jq = opts.values["jpeg-quality"].flatMap(Int.init) {
-                    preset.scanParameters.transferFormat = .hardwareJPEG
-                    preset.scanParameters.jpegQuality = jq
-                }
-                if opts.flags.contains("simplex") {
-                    preset.scanParameters.duplex = false
-                } else if opts.flags.contains("duplex") {
-                    preset.scanParameters.duplex = true
-                }
-                if let outDir = opts.values["out"] {
-                    preset.outputRule.outputDirectory = outDir
-                }
-
+                let basePreset = try CLIParser.resolvePreset(args: opts, config: cfg)
+                let preset = try CLIParser.applyOverrides(opts, to: basePreset)
                 let override = try await opts.targetOverride()
+
                 let summary = try await controller.executePreset(
                     preset,
                     targetOverride: override,
                     preferESCLDriverless: opts.flags.contains("escl"),
-                    onStatus: { msg in print("  -> \(msg)") }
+                    onStatus: quiet ? nil : { msg in print("  -> \(msg)") }
                 )
-                print("\n스캔 및 후처리 완료!")
-                print("• 저장 파일 : \(summary.primaryOutputPath)")
-                print("• 페이지 수 : 입력 \(summary.inputPageCount)p -> 유효 \(summary.keptPageCount)p (빈 페이지 제거 \(summary.skippedBlankPages)p)")
-                if let title = summary.extractedTitle {
-                    print("• 추출 제목 : \(title)")
+
+                if jsonOut {
+                    var payload: [String: Any] = [
+                        "outputPath": summary.primaryOutputPath,
+                        "inputPages": summary.inputPageCount,
+                        "keptPages": summary.keptPageCount,
+                        "skippedBlankPages": summary.skippedBlankPages,
+                        "presetID": preset.id,
+                        "dpi": preset.scanParameters.dpi
+                    ]
+                    if let title = summary.extractedTitle {
+                        payload["extractedTitle"] = title
+                    }
+                    try printJSON(payload)
+                } else {
+                    print("\n스캔 및 후처리 완료!")
+                    print("• 저장 파일 : \(summary.primaryOutputPath)")
+                    print("• 페이지 수 : 입력 \(summary.inputPageCount)p -> 유효 \(summary.keptPageCount)p (빈 페이지 제거 \(summary.skippedBlankPages)p)")
+                    if let title = summary.extractedTitle {
+                        print("• 추출 제목 : \(title)")
+                    }
                 }
 
-            case "ocr":
+            case "convert", "ocr":
                 guard !opts.positional.isEmpty else {
-                    print("사용법: ds785w ocr <이미지경로...> [--out <저장폴더>]")
+                    fputs("사용법: ds785w convert <이미지 또는 PDF 경로...> [-o <폴더 또는 출력.pdf>] [보정옵션]\n", stderr)
                     Foundation.exit(1)
                 }
-                var pages: [ScannedPage] = []
-                for (idx, path) in opts.positional.enumerated() {
-                    let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-                    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                          let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-                        print("이미지를 열 수 없습니다: \(path)")
-                        continue
-                    }
-                    let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
-                    let dpi = (props?[kCGImagePropertyDPIWidth] as? Int) ?? 300
-                    pages.append(ScannedPage(pageIndex: idx + 1, paperSerial: idx + 1, surface: .front, cgImage: img, dpi: dpi))
-                }
-                guard !pages.isEmpty else {
-                    Foundation.exit(1)
-                }
-                let outDir = opts.values["out"] ?? "~/Documents/Scans"
+                let cfg = controller.store.load()
+                let baseHQ = cfg.presets.first(where: { $0.id == "hq-1200" }) ?? ScanPreset.builtInDefaults[1]
+                var preset = baseHQ
+                // Offline convert defaults: keep original page dimensions/DPI unless user passes --dpi / --deskew
+                preset.scanParameters.autoCrop = false
+                preset.scanParameters.dpi = opts.values["dpi"].flatMap(Int.init) ?? 300
+                var defaultAdj = preset.resolvedAdjustments
+                defaultAdj.deskew = .off
+                preset.postProcessing.adjustments = defaultAdj
+                preset.postProcessing.enableSoftwareDeskew = false
+                preset = try CLIParser.applyOverrides(opts, to: preset)
+                let runPreset = preset.resolvedForExecution()
+
+                let pages = try CLIParser.loadInputPages(
+                    from: opts.positional,
+                    fallbackDPI: runPreset.scanParameters.dpi
+                )
                 let summary = try controller.pipeline.processAndSave(
                     pages: pages,
-                    presetName: "OCR_Import",
-                    options: PostProcessingOptions(),
-                    routing: OutputRoutingRule(
-                        outputDirectory: outDir,
-                        filenameTemplate: "{date}_{ocr_title}",
-                        format: .searchablePDF
-                    ),
-                    onProgress: { msg in print("  -> \(msg)") }
+                    presetName: "CLI_Convert",
+                    scanParameters: runPreset.scanParameters,
+                    options: runPreset.postProcessing,
+                    routing: runPreset.outputRule,
+                    onProgress: quiet ? nil : { msg in print("  -> \(msg)") }
                 )
-                print("한국어 Vision OCR 검색 PDF 생성 완료: \(summary.primaryOutputPath)")
-                if let title = summary.extractedTitle {
-                    print("추출된 문서 제목: \(title)")
+
+                if jsonOut {
+                    var payload: [String: Any] = [
+                        "outputPath": summary.primaryOutputPath,
+                        "inputPages": summary.inputPageCount,
+                        "keptPages": summary.keptPageCount,
+                        "skippedBlankPages": summary.skippedBlankPages
+                    ]
+                    if let title = summary.extractedTitle {
+                        payload["extractedTitle"] = title
+                    }
+                    try printJSON(payload)
+                } else {
+                    print("PDF 변환 및 보정 완료: \(summary.primaryOutputPath)")
+                    print("• 페이지 수 : 입력 \(summary.inputPageCount)p -> 유효 \(summary.keptPageCount)p (빈 페이지 제거 \(summary.skippedBlankPages)p)")
+                    if let title = summary.extractedTitle {
+                        print("• 추출 제목 : \(title)")
+                    }
                 }
 
             case "watch":

@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 UNIVERSAL="${UNIVERSAL:-0}"
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.1.0}"
 BUILD_DIR="${BUILD_DIR:-/tmp/ds785w-release-build}"
 DIST_DIR="${ROOT_DIR}/Dist"
 APP_BUNDLE="${DIST_DIR}/DS-785W Studio.app"
@@ -52,6 +52,7 @@ mkdir -p "${APP_BUNDLE}/Contents/Resources/en.lproj"
 rm -rf "${DIST_DIR}/DS785W Studio.app"
 
 cp "${BIN_DIR}/DS785WStudio" "${APP_BUNDLE}/Contents/MacOS/DS785WStudio"
+cp "${BIN_DIR}/ds785w" "${APP_BUNDLE}/Contents/MacOS/ds785w"
 mkdir -p "${DIST_DIR}/bin"
 cp "${BIN_DIR}/ds785w" "${DIST_DIR}/bin/ds785w"
 
@@ -64,6 +65,7 @@ if command -v dsymutil >/dev/null 2>&1; then
   dsymutil "${BIN_DIR}/ds785w" -o "${SYM_DIR}/ds785w.dSYM" 2>/dev/null || true
 fi
 strip -x "${APP_BUNDLE}/Contents/MacOS/DS785WStudio"
+strip -x "${APP_BUNDLE}/Contents/MacOS/ds785w"
 strip -x "${DIST_DIR}/bin/ds785w"
 
 # Generate 100% original procedural vector AppIcon.icns (zero vendor assets copied or bundled)
@@ -130,6 +132,7 @@ cat > "${APP_BUNDLE}/Contents/Resources/en.lproj/InfoPlist.strings" <<'STRINGS'
 STRINGS
 
 echo "[3/3] Ad-hoc signing app bundle and CLI..."
+codesign --force --sign - "${APP_BUNDLE}/Contents/MacOS/ds785w"
 codesign --force --deep --sign - "${APP_BUNDLE}"
 codesign --force --sign - "${DIST_DIR}/bin/ds785w"
 

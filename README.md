@@ -27,7 +27,7 @@ not affiliated with Seiko Epson Corporation.
 - To install when macOS prompts: **right-click the `.pkg` → Open**, or run in
   Terminal:
   ```sh
-  sudo installer -pkg ~/Downloads/DS-785W-1.0.0.pkg -target /
+  sudo installer -pkg ~/Downloads/DS-785W-1.1.0.pkg -target /
   ```
 - No background daemons, login items, or kernel extensions are installed.
 
@@ -37,21 +37,26 @@ not affiliated with Seiko Epson Corporation.
   IOKit USB (`0x04B8:0x01A3`), native ESC/I-2 over TCP 1865 (`ISPacket` with
   TLS/plain fallback), and Wi-Fi AirScan (`eSCL`). Works cleanly even if all
   Epson apps and frameworks are deleted from your Mac.
-- **Two Streamlined Modes:**
-  - **300 dpi 고속 (Fast):** Hardware JPEG zero-redecode passthrough with
-    lossless JPEG Huffman optimization (`maxDiff = 0`), finishing PDF assembly
-    in milliseconds.
+- **Two Streamlined Modes with Sensible Defaults:**
+  - **300 dpi 고속 (Fast — Default):** Hardware JPEG Q=90 zero-redecode
+    passthrough with lossless JPEG Huffman optimization (`maxDiff = 0`),
+    automatic blank-page skip, Korean+English Apple Vision OCR searchable PDF,
+    smart document filenames, and automatic Finder reveal.
   - **1200 dpi 고급 (High Quality):** 600 dpi lossless RAW capture with
     calibrated sRGB gamma 2.2 + Mac optical ISP (2D Retinex illumination
     normalization, self-guided denoising, Polesel cubic adaptive sharpening,
     4-edge sub-pixel deskew, 600 → 1200 dpi Lanczos-5 upscaling, 1-bit lossless
     `/FlateDecode` monochrome PDF, and Apple Vision Korean/English OCR).
-- **Full Image Optimization Parity & Live 1:1 Before/After Preview:**
-  - Document presets (`원본`, `텍스트`, `텍스트+사진`, `사진`, `서식`),
-    background removal (`끔 / 표준 / 높음`, preserving light-gray textbook
-    diagram boxes and colored chapter banners), text enhancement, deskew,
-    auto-rotation, color dropout/enhancement, descreening, punch-hole removal,
-    edge fill, blank-page sensitivity, and tone sliders.
+- **Reactive Typography, Full Image Optimization & Live 1:1 Before/After Preview:**
+  - Fonts, spacing, column proportions, and the before/after preview scale
+    reactively with window size from compact single-column (`400×500`) to wide
+    desktop layouts (`1560×1080+`).
+  - Document presets (`원본`, `텍스트`, `텍스트+사진`, `사진`, `서식`) with
+    recommended indicators, 1-click quick save folders (`문서/Scans`, `데스크톱`,
+    `다운로드`), background removal (`끔 / 표준 / 높음`, preserving light-gray
+    textbook diagram boxes and colored chapter banners), text enhancement,
+    deskew, auto-rotation, color dropout/enhancement, descreening, punch-hole
+    removal, edge fill, blank-page sensitivity, and tone sliders.
   - Built-in before/after preview rendered by the exact scan pipeline, with
     **Full Page / 1:1 Text & Bleed / 1:1 Diagram & Halftone** zoom, a pure
     `#FFFFFF` white reference frame, and live pixel measurements.
@@ -61,12 +66,29 @@ not affiliated with Seiko Epson Corporation.
 
 ## 3. Command-Line Tool (`ds785w`)
 
+`ds785w` is installed to `/usr/local/bin/ds785w` by the `.pkg` installer, bundled
+inside `DS-785W Studio.app/Contents/MacOS/ds785w`, and can also be linked into
+your user `PATH` directly from the app menu (**메뉴 → 터미널 도구(ds785w) PATH 등록**).
+
 ```sh
-ds785w discover
+# Sensible default scan (300 dpi duplex color, blank skip, Korean/English OCR PDF)
+ds785w scan
+
+# Quick mode shortcuts & exact output PDF path
+ds785w fast -o ~/Desktop/receipt.pdf
+ds785w hq   -o ~/Desktop/book.pdf --punch-holes --auto-rotate
+
+# Forms / B&W / red color dropout / JSON output for scripting
+ds785w scan --color gray --dropout red --bg-removal standard -o ~/Desktop/form.pdf --json
+
+# Offline convert & enhance existing images or PDFs into searchable PDFs
+ds785w convert scan1.png scan2.png -o ~/Desktop/combined.pdf --bg-removal standard
+ds785w convert old_scan.pdf -o ~/Desktop/clean_ocr.pdf --bg-removal high --auto-rotate
+
+# Device discovery, status, counters & hardware maintenance
+ds785w discover --json
 ds785w status
-ds785w scan --preset fast-300
-ds785w scan --preset hq-1200 --out ~/Desktop
-ds785w scan --ip 192.0.2.25 --preset hq-1200 --duplex
+ds785w clean
 ds785w --help
 ```
 
@@ -86,7 +108,7 @@ make test
 # Build release app & CLI
 make build
 
-# Build universal bilingual .pkg installer (outputs build/DS-785W-1.0.0.pkg)
+# Build universal bilingual .pkg installer (outputs build/DS-785W-1.1.0.pkg)
 make pkg
 
 # Install or uninstall locally

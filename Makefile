@@ -1,4 +1,4 @@
-VERSION ?= 1.0.0
+VERSION ?= 1.1.0
 
 .PHONY: all build universal pkg test install uninstall clean
 

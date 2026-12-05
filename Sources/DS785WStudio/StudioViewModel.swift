@@ -180,6 +180,15 @@ public final class StudioViewModel: ObservableObject {
         }
     }
 
+    /// Restores the active scan mode's recommended sensible image options (`300 고속` -> 원본, `1200 고급` -> 텍스트).
+    public func resetImageOptionsToSensibleDefault() {
+        let mode = workingPreset.scanParameters.pipelineMode
+        workingPreset.postProcessing.adjustments = ImageAdjustments.defaults(for: mode)
+        persistWorkingPresetSilently()
+        statusLine = "권장 기본값으로 복원됨"
+        refreshPreview()
+    }
+
     /// Re-renders the live before/after preview and measured metrics off the main thread (debounced).
     public func refreshPreview() {
         let adj = adjustments
@@ -443,11 +452,61 @@ public final class StudioViewModel: ObservableObject {
             } else {
                 folderPath = url.path
             }
-            workingPreset.outputRule.outputDirectory = folderPath
-            for idx in config.presets.indices {
-                config.presets[idx].outputRule.outputDirectory = folderPath
+            setOutputDirectory(folderPath)
+        }
+    }
+
+    public func setOutputDirectory(_ folderPath: String) {
+        workingPreset.outputRule.outputDirectory = folderPath
+        for idx in config.presets.indices {
+            config.presets[idx].outputRule.outputDirectory = folderPath
+        }
+        persistWorkingPresetSilently()
+    }
+
+    /// Links the bundled `ds785w` CLI binary into `~/.local/bin/ds785w` (and `/opt/homebrew/bin/ds785w` if writable).
+    public func installCLIToUserPath() {
+        let fm = FileManager.default
+        let bundledCLI = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/ds785w")
+        let fallbackCLI = URL(fileURLWithPath: "/usr/local/bin/ds785w")
+        let sourceURL: URL? = fm.isExecutableFile(atPath: bundledCLI.path)
+            ? bundledCLI
+            : (fm.isExecutableFile(atPath: fallbackCLI.path) ? fallbackCLI : nil)
+
+        guard let sourceURL else {
+            statusLine = "내장 ds785w CLI를 찾지 못했습니다 (sudo ./install.sh 사용)"
+            return
+        }
+
+        var installedPaths: [String] = []
+        let homeBin = fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin", isDirectory: true)
+        var candidates: [URL] = [homeBin]
+        let brewBin = URL(fileURLWithPath: "/opt/homebrew/bin", isDirectory: true)
+        if fm.isWritableFile(atPath: brewBin.path) {
+            candidates.insert(brewBin, at: 0)
+        }
+
+        for dir in candidates {
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let linkURL = dir.appendingPathComponent("ds785w")
+                if fm.fileExists(atPath: linkURL.path) || (try? fm.attributesOfItem(atPath: linkURL.path)) != nil {
+                    try fm.removeItem(at: linkURL)
+                }
+                try fm.createSymbolicLink(at: linkURL, withDestinationURL: sourceURL)
+                installedPaths.append(linkURL.path)
+            } catch {
+                continue
             }
-            persistWorkingPresetSilently()
+        }
+
+        if let first = installedPaths.first {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString("ds785w --help", forType: .string)
+            statusLine = "터미널 도구 등록됨: \(first)"
+            appendLog("CLI PATH 등록 완료: \(installedPaths.joined(separator: ", "))")
+        } else {
+            statusLine = "CLI PATH 등록 실패 (터미널에서 sudo ./install.sh 실행)"
         }
     }
 

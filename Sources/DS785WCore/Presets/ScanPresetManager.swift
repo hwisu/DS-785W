@@ -69,17 +69,45 @@ public struct OutputRoutingRule: Codable, Hashable, Sendable {
     public var filenameTemplate: String // Tokens: {date}, {time}, {preset}, {ocr_title}, {pages}
     public var format: OutputFileFormat
     public var openInFinderAfterSave: Bool
+    /// Optional explicit output file path (e.g. CLI `-o ~/Desktop/report.pdf`). Omitted from JSON when `nil`.
+    public var explicitOutputFilePath: String?
 
     public init(
         outputDirectory: String = "~/Documents/Scans",
         filenameTemplate: String = "{date}_{time}_{ocr_title}",
         format: OutputFileFormat = .searchablePDF,
-        openInFinderAfterSave: Bool = false
+        openInFinderAfterSave: Bool = true,
+        explicitOutputFilePath: String? = nil
     ) {
         self.outputDirectory = outputDirectory
         self.filenameTemplate = filenameTemplate
         self.format = format
         self.openInFinderAfterSave = openInFinderAfterSave
+        self.explicitOutputFilePath = explicitOutputFilePath
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case outputDirectory, filenameTemplate, format, openInFinderAfterSave, explicitOutputFilePath
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        outputDirectory = try c.decodeIfPresent(String.self, forKey: .outputDirectory) ?? "~/Documents/Scans"
+        filenameTemplate = try c.decodeIfPresent(String.self, forKey: .filenameTemplate) ?? "{date}_{time}_{ocr_title}"
+        format = try c.decodeIfPresent(OutputFileFormat.self, forKey: .format) ?? .searchablePDF
+        openInFinderAfterSave = try c.decodeIfPresent(Bool.self, forKey: .openInFinderAfterSave) ?? true
+        explicitOutputFilePath = try c.decodeIfPresent(String.self, forKey: .explicitOutputFilePath)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(outputDirectory, forKey: .outputDirectory)
+        try c.encode(filenameTemplate, forKey: .filenameTemplate)
+        try c.encode(format, forKey: .format)
+        try c.encode(openInFinderAfterSave, forKey: .openInFinderAfterSave)
+        if let explicitOutputFilePath, !explicitOutputFilePath.isEmpty {
+            try c.encode(explicitOutputFilePath, forKey: .explicitOutputFilePath)
+        }
     }
 
     public var resolvedDirectoryURL: URL {
@@ -123,7 +151,7 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
             id: "fast-300",
             name: "300 dpi 고속",
             symbolName: "bolt.fill",
-            summary: "최고속 연속 스캔 위주 · 스캐너 하드웨어 처리 · PDF",
+            summary: "일상 문서 권장 · 고속 하드웨어 처리 · 한/영 검색 PDF",
             assignedButtonID: 1,
             scanParameters: ScanParameters(
                 pipelineMode: .scannerHardware,
@@ -131,7 +159,7 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
                 duplex: true,
                 colorMode: .color24,
                 transferFormat: .hardwareJPEG,
-                jpegQuality: 80,
+                jpegQuality: 90,
                 skipHardwareEnhancement: false,
                 autoCrop: true,
                 inscribedAutoCrop: true,
@@ -145,21 +173,22 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
                 enableSoftwareDeskew: false,
                 edgeCleanupPx: 0,
                 skipBlankPagesSoftware: true,
-                enableVisionOCR: false,
+                enableVisionOCR: true,
                 pdfJPEGCompressionQuality: 0.88,
                 adjustments: ImageAdjustments.defaults(for: .scannerHardware)
             ),
             outputRule: OutputRoutingRule(
                 outputDirectory: "~/Documents/Scans",
                 filenameTemplate: "{date}_{time}_{ocr_title}",
-                format: .searchablePDF
+                format: .searchablePDF,
+                openInFinderAfterSave: true
             )
         ),
         ScanPreset(
             id: "hq-1200",
             name: "1200 dpi 고급",
             symbolName: "sparkles",
-            summary: "시간이 걸려도 고화질 위주 · 노이즈 정화 · 자동 여백 재단 · 1200dpi PDF",
+            summary: "책·중요 문서 권장 · 순백 배경·글자 보정 · 1200dpi 한/영 검색 PDF",
             assignedButtonID: 2,
             scanParameters: ScanParameters(
                 pipelineMode: .macDirectISP,
@@ -187,7 +216,8 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
             outputRule: OutputRoutingRule(
                 outputDirectory: "~/Documents/Scans",
                 filenameTemplate: "{date}_{time}_{ocr_title}",
-                format: .searchablePDF
+                format: .searchablePDF,
+                openInFinderAfterSave: true
             )
         )
     ]
@@ -219,7 +249,7 @@ public struct ScanHistoryEntry: Identifiable, Codable, Sendable {
 }
 
 public struct DS785WAppConfig: Codable, Sendable {
-    public static let currentSchemaVersion = 8
+    public static let currentSchemaVersion = 9
 
     public var schemaVersion: Int?
     public var connectionMode: ScannerConnectionMode?
@@ -313,8 +343,9 @@ public final class ScanPresetStore {
                     decoded.defaultPresetID = "fast-300"
                 }
             } else {
-                // Non-destructive v5..v7 -> v8 migration: preserve user folders, custom profiles & history
-                // while fixing the old `.mixed` `contrast = -8` gray-paper bug and tuning `hq-1200` PDF quality.
+                // Non-destructive v5..v8 -> v9 migration: preserve user folders, custom profiles & history
+                // while fixing the old `.mixed` `contrast = -8` bug, upgrading `fast-300` JPEG quality (80->90) & OCR,
+                // enabling Finder reveal by default, and tuning `hq-1200` PDF quality.
                 for idx in decoded.presets.indices {
                     decoded.presets[idx].outputRule.format = .searchablePDF
                     if var adj = decoded.presets[idx].postProcessing.adjustments, adj.contrast == -8 {
@@ -325,9 +356,24 @@ public final class ScanPresetStore {
                         }
                         decoded.presets[idx].postProcessing.adjustments = adj
                     }
-                    if decoded.presets[idx].id == "hq-1200",
-                       decoded.presets[idx].postProcessing.pdfJPEGCompressionQuality >= 0.94 {
-                        decoded.presets[idx].postProcessing.pdfJPEGCompressionQuality = 0.88
+                    if decoded.presets[idx].id == "fast-300" {
+                        if decoded.presets[idx].scanParameters.jpegQuality <= 80 {
+                            decoded.presets[idx].scanParameters.jpegQuality = 90
+                        }
+                        if savedVersion < 9 {
+                            decoded.presets[idx].postProcessing.enableVisionOCR = true
+                            decoded.presets[idx].outputRule.openInFinderAfterSave = true
+                            decoded.presets[idx].summary = ScanPreset.builtInDefaults[0].summary
+                        }
+                    }
+                    if decoded.presets[idx].id == "hq-1200" {
+                        if decoded.presets[idx].postProcessing.pdfJPEGCompressionQuality >= 0.94 {
+                            decoded.presets[idx].postProcessing.pdfJPEGCompressionQuality = 0.88
+                        }
+                        if savedVersion < 9 {
+                            decoded.presets[idx].outputRule.openInFinderAfterSave = true
+                            decoded.presets[idx].summary = ScanPreset.builtInDefaults[1].summary
+                        }
                     }
                 }
             }
