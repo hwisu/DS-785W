@@ -1484,8 +1484,7 @@ public final class NativeESCI2Session {
             entries.append(ESCI2WireCodec.encodeFourCC("#CMX") + ESCI2WireCodec.encodeFourCC("UNIT"))
         }
         if supportsCropMargin && hwCropApplied {
-            let desiredMargin = (!isMacDirect && params.inscribedAutoCrop) ? -3 : 0
-            let clampedMargin = max(cropMarginRange.lowerBound, min(cropMarginRange.upperBound, desiredMargin))
+            let clampedMargin = max(cropMarginRange.lowerBound, min(cropMarginRange.upperBound, 0))
             entries.append(ESCI2WireCodec.encodeFourCC("#CRP") + ESCI2WireCodec.encodeNumber(clampedMargin))
         }
         if let qCode = ESCI2Session.resolveQuietModeCode(enabled: params.quietMode, supported: supportedQuietModes) {

@@ -42,6 +42,13 @@ extension VisionProPipeline {
         let deg = Double.pi / 180.0
         if let fit = paperEdgeSkewFit(rawImage, platenBG: platenBG) {
             if fit.agreeingEdges >= 2 {
+                if let content = estimateContentSkewProjection(
+                    croppedImage,
+                    centerRadians: fit.radians,
+                    halfRangeRadians: 0.5 * deg
+                ), content.confidence >= 1.6 {
+                    return DocumentSkewEstimate(radians: content.radians, source: .paperEdgeRefinedByText)
+                }
                 return DocumentSkewEstimate(radians: fit.radians, source: .paperEdges)
             }
             if let content = estimateContentSkewProjection(

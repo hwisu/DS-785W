@@ -431,7 +431,7 @@ public final class VisionProPipeline: @unchecked Sendable {
             )
             // Rotate for any measurable skew >= 0.04° (sub-pixel edge fits are accurate to ~0.02°)
             if abs(skewAngleRad) >= 0.0007, abs(skewAngleRad) < 0.22 {
-                if shouldAutoCrop {
+                if shouldAutoCrop, let rect = firstCropRect {
                     let bgFill: (CGFloat, CGFloat, CGFloat) = {
                         if let bg = effectivePlatenBG {
                             return (CGFloat(bg.red) / 255.0, CGFloat(bg.green) / 255.0, CGFloat(bg.blue) / 255.0)
@@ -441,7 +441,6 @@ public final class VisionProPipeline: @unchecked Sendable {
                     // Rotate only the region around the sheet (first crop + tilt sweep + 10 mm backing margin)
                     // instead of the full overscan window: less memory and fewer interpolated pixels.
                     let roiImage: CGImage = {
-                        guard let rect = firstCropRect else { return sourceRaw }
                         let sweep = abs(sin(skewAngleRad)) * Double(max(rect.width, rect.height))
                         let margin = CGFloat(sweep + Double(max(75, pageDPI)) * 10.0 / 25.4)
                         let roi = rect.insetBy(dx: -margin, dy: -margin)
@@ -453,7 +452,10 @@ public final class VisionProPipeline: @unchecked Sendable {
                     let rotated = rotateImage(roiImage, radians: -skewAngleRad, exteriorRGB: bgFill)
                     workingImage = Self.cropToPaperSheet(rotated, dpi: pageDPI, platenBG: effectivePlatenBG)
                 } else {
-                    workingImage = rotateImage(workingImage, radians: -skewAngleRad, exteriorRGB: (1.0, 1.0, 1.0))
+                    // Already cropped to the sheet (e.g. hardware `#ADF CRP `): fill tiny rotation slivers with
+                    // the sheet's own paper tone instead of re-cropping inward into tight margins.
+                    let paperFill = Self.estimateSheetPaperFillRGB(workingImage)
+                    workingImage = rotateImage(workingImage, radians: -skewAngleRad, exteriorRGB: paperFill)
                 }
             }
         }
@@ -470,13 +472,8 @@ public final class VisionProPipeline: @unchecked Sendable {
             workingImage = Self.descreen(workingImage, dpi: pageDPI)
         }
 
-        // Stage 2/3: Clean-room optical ISP + DPI-scaled border polish (removes residual ~1mm bevel fringe).
-        // In Mac ISP mode the border fill is fused into the ISP output pass (no extra full-frame copy).
-        let scaledBorderPx: Int = {
-            guard options.edgeCleanupPx > 0 || (isMacDirectISP && shouldAutoCrop) else { return 0 }
-            let mmBasedPx = shouldAutoCrop ? Int((Double(pageDPI) * 1.2 / 25.4).rounded()) : 0
-            return max(options.edgeCleanupPx, mmBasedPx)
-        }()
+        // Stage 2/3: Clean-room optical ISP + content-safe residual bevel fringe polish
+        // (never blindly overwrites tight edge ink or full-bleed colored chapter banners).
         let hardwareModeNeedsISP = adjustments.map { $0.backgroundRemoval != .off || $0.textEnhancement != .off } ?? false
         if isMacDirectISP || hardwareModeNeedsISP {
             workingImage = developSensorRAWOnMac(
@@ -486,14 +483,15 @@ public final class VisionProPipeline: @unchecked Sendable {
                 colorMode: ispColorMode,
                 unsharpIntensity: options.macUnsharpIntensity,
                 extraBleedSuppression: options.bleedThroughSuppression ? options.bleedThroughStrength : 0.0,
-                whiteBorderPx: scaledBorderPx
+                whiteBorderPx: 0
             )
-        } else {
-            if options.bleedThroughSuppression && options.bleedThroughStrength > 0.01 {
-                workingImage = applyBleedThroughSuppression(workingImage, strength: options.bleedThroughStrength)
-            }
-            if scaledBorderPx > 0 {
-                workingImage = Self.cleanBorderEdges(workingImage, borderPx: scaledBorderPx)
+        } else if options.bleedThroughSuppression && options.bleedThroughStrength > 0.01 {
+            workingImage = applyBleedThroughSuppression(workingImage, strength: options.bleedThroughStrength)
+        }
+        if (firstCropRect != nil || options.edgeCleanupPx > 0) && (adjustments?.edgeFill ?? ImageAdjustments.EdgeFill.none) == ImageAdjustments.EdgeFill.none {
+            let maxFringePx = max(options.edgeCleanupPx, firstCropRect != nil ? Int((Double(pageDPI) * 0.9 / 25.4).rounded()) : 0)
+            if maxFringePx > 0 {
+                workingImage = Self.polishResidualEdgeFringeIfSafe(workingImage, maxBorderPx: maxFringePx)
             }
         }
 
@@ -1779,6 +1777,144 @@ public final class VisionProPipeline: @unchecked Sendable {
         return ctx.makeImage() ?? image
     }
 
+    /// Estimates the sheet's neutral paper RGB for non-clipping deskew corner fills on already-cropped pages.
+    static func estimateSheetPaperFillRGB(_ image: CGImage) -> (CGFloat, CGFloat, CGFloat) {
+        let sw = min(160, max(16, image.width))
+        let sh = min(220, max(16, Int((Double(image.height) * Double(sw) / Double(max(1, image.width))).rounded())))
+        var rgba = [UInt8](repeating: 255, count: sw * sh * 4)
+        guard let ctx = CGContext(
+            data: &rgba, width: sw, height: sh, bitsPerComponent: 8, bytesPerRow: sw * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            return (1.0, 1.0, 1.0)
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: sw, height: sh))
+        var rs: [UInt8] = [], gs: [UInt8] = [], bs: [UInt8] = []
+        for y in 0..<sh {
+            for x in 0..<sw {
+                let off = (y * sw + x) * 4
+                let r = rgba[off], g = rgba[off + 1], b = rgba[off + 2]
+                let luma = (77 * Int(r) + 150 * Int(g) + 29 * Int(b) + 128) >> 8
+                let chroma = max(Int(r), max(Int(g), Int(b))) - min(Int(r), min(Int(g), Int(b)))
+                if luma >= 180 && chroma <= 24 {
+                    rs.append(r); gs.append(g); bs.append(b)
+                }
+            }
+        }
+        guard rs.count >= 16 else { return (1.0, 1.0, 1.0) }
+        rs.sort(); gs.sort(); bs.sort()
+        let mid = rs.count / 2
+        return (CGFloat(rs[mid]) / 255.0, CGFloat(gs[mid]) / 255.0, CGFloat(bs[mid]) / 255.0)
+    }
+
+    /// Whitens ONLY neutral light-to-mid-gray residual paper-edge bevel fringe (`95 <= luma < 248`, `chroma < 24`)
+    /// from each outer edge inward, stopping immediately before any tight dark ink (`luma < 95`), colored banner
+    /// (`chroma >= 24`), or already-clean white paper.
+    public static func polishResidualEdgeFringeIfSafe(_ image: CGImage, maxBorderPx: Int) -> CGImage {
+        let w = image.width
+        let h = image.height
+        let b = max(0, min(maxBorderPx, min(w, h) / 48))
+        guard b > 0, w > b * 8, h > b * 8 else { return image }
+
+        let isGray = isGrayImage(image)
+        if isGray {
+            var gray = [UInt8](unsafeUninitializedCapacity: w * h) { _, n in n = w * h }
+            guard let ctx = CGContext(
+                data: &gray, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else { return image }
+            ctx.setBlendMode(.copy)
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+            func safeGrayDepth(lineCount: Int, lineLen: Int, pixelAt: (Int, Int) -> UInt8) -> Int {
+                var depth = 0
+                for d in 0..<lineCount {
+                    var whiteCnt = 0
+                    var minV: UInt8 = 255
+                    var hasInk = false
+                    for i in 0..<lineLen {
+                        let v = pixelAt(d, i)
+                        if v < 95 { hasInk = true; break }
+                        if v < minV { minV = v }
+                        if v >= 248 { whiteCnt += 1 }
+                    }
+                    if hasInk { break }
+                    if whiteCnt * 100 >= lineLen * 92 && minV >= 232 { break }
+                    depth = d + 1
+                }
+                return depth
+            }
+
+            let topD = safeGrayDepth(lineCount: b, lineLen: w) { d, x in gray[d * w + x] }
+            let botD = safeGrayDepth(lineCount: b, lineLen: w) { d, x in gray[(h - 1 - d) * w + x] }
+            let leftD = safeGrayDepth(lineCount: b, lineLen: h) { d, y in gray[y * w + d] }
+            let rightD = safeGrayDepth(lineCount: b, lineLen: h) { d, y in gray[y * w + (w - 1 - d)] }
+            guard topD > 0 || botD > 0 || leftD > 0 || rightD > 0 else { return image }
+
+            if topD > 0 { for y in 0..<topD { for x in 0..<w { gray[y * w + x] = 255 } } }
+            if botD > 0 { for y in (h - botD)..<h { for x in 0..<w { gray[y * w + x] = 255 } } }
+            if leftD > 0 { for y in 0..<h { for x in 0..<leftD { gray[y * w + x] = 255 } } }
+            if rightD > 0 { for y in 0..<h { for x in (w - rightD)..<w { gray[y * w + x] = 255 } } }
+            return ctx.makeImage() ?? image
+        }
+
+        let rowBytes = w * 4
+        var rgba = [UInt8](unsafeUninitializedCapacity: h * rowBytes) { _, n in n = h * rowBytes }
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: rowBytes,
+            space: sRGB,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else { return image }
+        ctx.setBlendMode(.copy)
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let (topD, botD, leftD, rightD): (Int, Int, Int, Int) = rgba.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return (0, 0, 0, 0) }
+            func safeRGBADepth(lineCount: Int, lineLen: Int, offsetAt: (Int, Int) -> Int) -> Int {
+                var depth = 0
+                for d in 0..<lineCount {
+                    var whiteCnt = 0
+                    var colorCnt = 0
+                    var minV = 255
+                    var hasInk = false
+                    for i in 0..<lineLen {
+                        let o = offsetAt(d, i)
+                        let r = Int(base[o]), g = Int(base[o + 1]), bl = Int(base[o + 2])
+                        let y = (77 * r + 150 * g + 29 * bl + 128) >> 8
+                        if y < 95 { hasInk = true; break }
+                        if y < minV { minV = y }
+                        if y >= 248 { whiteCnt += 1 }
+                        let ch = max(r, max(g, bl)) - min(r, min(g, bl))
+                        if ch >= 24 { colorCnt += 1 }
+                    }
+                    if hasInk { break }
+                    if colorCnt * 100 >= lineLen * 3 { break }
+                    if whiteCnt * 100 >= lineLen * 92 && minV >= 232 { break }
+                    depth = d + 1
+                }
+                return depth
+            }
+            let t = safeRGBADepth(lineCount: b, lineLen: w) { d, x in d * rowBytes + x * 4 }
+            let bt = safeRGBADepth(lineCount: b, lineLen: w) { d, x in (h - 1 - d) * rowBytes + x * 4 }
+            let l = safeRGBADepth(lineCount: b, lineLen: h) { d, y in y * rowBytes + d * 4 }
+            let r = safeRGBADepth(lineCount: b, lineLen: h) { d, y in y * rowBytes + (w - 1 - d) * 4 }
+            return (t, bt, l, r)
+        }
+        guard topD > 0 || botD > 0 || leftD > 0 || rightD > 0 else { return image }
+
+        rgba.withUnsafeMutableBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return }
+            if topD > 0 { for y in 0..<topD { (base + y * rowBytes).update(repeating: 255, count: rowBytes) } }
+            if botD > 0 { for y in (h - botD)..<h { (base + y * rowBytes).update(repeating: 255, count: rowBytes) } }
+            if leftD > 0 { for y in 0..<h { (base + y * rowBytes).update(repeating: 255, count: leftD * 4) } }
+            if rightD > 0 { for y in 0..<h { (base + y * rowBytes + (w - rightD) * 4).update(repeating: 255, count: rightD * 4) } }
+        }
+        return ctx.makeImage() ?? image
+    }
+
     public func applyBleedThroughSuppression(_ image: CGImage, strength: Double) -> CGImage {
         let clamped = max(0.0, min(1.0, strength))
         guard clamped > 0.01 else { return image }
@@ -1936,8 +2072,8 @@ public final class VisionProPipeline: @unchecked Sendable {
         let fullH = image.height
         guard fullW >= 120, fullH >= 120 else { return nil }
 
-        let sw = min(480, fullW)
-        let sh = max(64, min(960, Int((Double(fullH) * Double(sw) / Double(fullW)).rounded())))
+        let sw = min(720, fullW)
+        let sh = max(64, min(1440, Int((Double(fullH) * Double(sw) / Double(fullW)).rounded())))
         var rgba = [UInt8](repeating: 0, count: sw * sh * 4)
         guard let ctx = CGContext(
             data: &rgba,
@@ -1950,12 +2086,13 @@ public final class VisionProPipeline: @unchecked Sendable {
         ) else {
             return nil
         }
-        ctx.interpolationQuality = .low
+        ctx.interpolationQuality = .medium
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: sw, height: sh))
 
         let resolvedBG = resolvePlatenBG(for: image, hardwareHint: platenBG)
         let isGraySource = isGrayImage(image)
         var luma = [UInt8](repeating: 0, count: sw * sh)
+        var chroma = [UInt8](repeating: 0, count: sw * sh)
         // `nonPlaten[i]` is 255 when pixel `i` is definitely NOT ADF platen (bright paper, colored paper, or dark ink!), 0 when platen
         var nonPlaten = [UInt8](repeating: 0, count: sw * sh)
         rgba.withUnsafeBufferPointer { ptr in
@@ -1967,6 +2104,7 @@ public final class VisionProPipeline: @unchecked Sendable {
                 let b = base[off + 2]
                 let y = UInt8(clamping: (77 * Int(r) + 150 * Int(g) + 29 * Int(b) + 128) >> 8)
                 luma[i] = y
+                chroma[i] = UInt8(clamping: max(Int(r), max(Int(g), Int(b))) - min(Int(r), min(Int(g), Int(b))))
                 if let bg = resolvedBG {
                     let isPlaten = isGraySource ? bg.isPlatenLuma(y) : bg.isPlatenPixel(r: r, g: g, b: b)
                     nonPlaten[i] = isPlaten ? 0 : 255
@@ -2193,12 +2331,43 @@ public final class VisionProPipeline: @unchecked Sendable {
             rx -= 1
         }
 
-        // Pass 3 (Cast-Shadow Plateau Trim): Step past oblique CIS LED paper-edge cast shadows into the interior sheet plateau
+        // Pass 3 (Content-Guarded Cast-Shadow & Adaptive Bevel Trim):
+        // Only trims genuine neutral-gray paper-edge shadows/bevels and stops immediately before any tight
+        // dark ink/border strokes or full-bleed colored graphics.
         let scaleX = Double(fullW) / Double(sw)
         let scaleY = Double(fullH) / Double(sh)
-        let maxShadowRows = max(1, min(6, Int((Double(max(75, dpi)) * 2.2 / 25.4 / scaleY).rounded())))
-        let maxShadowCols = max(1, min(6, Int((Double(max(75, dpi)) * 2.2 / 25.4 / scaleX).rounded())))
+        let maxShadowRows = max(1, min(8, Int((Double(max(75, dpi)) * 2.2 / 25.4 / scaleY).rounded())))
+        let maxShadowCols = max(1, min(8, Int((Double(max(75, dpi)) * 2.2 / 25.4 / scaleX).rounded())))
+        let darkInkCut = min(85, max(42, Int(resolvedBG?.lumaCenter ?? 108) - 24))
 
+        func rowHasTightContent(_ r: Int) -> Bool {
+            let span = max(1, rightCol - leftCol + 1)
+            let rowBase = r * sw
+            var inkHits = 0
+            var colorHits = 0
+            for x in leftCol...rightCol {
+                let idx = rowBase + x
+                let yv = Int(luma[idx])
+                if yv < darkInkCut { inkHits += 1 }
+                if chroma[idx] >= 28 && yv >= 65 { colorHits += 1 }
+            }
+            return inkHits >= max(2, span / 120) || colorHits * 20 >= span
+        }
+
+        func colHasTightContent(_ c: Int) -> Bool {
+            let span = max(1, bottomRow - topRow + 1)
+            var inkHits = 0
+            var colorHits = 0
+            for y in topRow...bottomRow {
+                let idx = y * sw + c
+                let yv = Int(luma[idx])
+                if yv < darkInkCut { inkHits += 1 }
+                if chroma[idx] >= 28 && yv >= 65 { colorHits += 1 }
+            }
+            return inkHits >= max(2, span / 120) || colorHits * 20 >= span
+        }
+
+        var interiorPaperP25 = 225
         let inW = rightCol - leftCol + 1
         let inH = bottomRow - topRow + 1
         if inW >= 16 && inH >= 16 {
@@ -2221,6 +2390,7 @@ public final class VisionProPipeline: @unchecked Sendable {
             if scratch.count >= 16 {
                 scratch.sort()
                 let interiorP25 = Int(scratch[scratch.count / 4])
+                interiorPaperP25 = interiorP25
                 if interiorP25 >= 185 {
                     let bgUpper = Int(resolvedBG?.lumaUpperBound ?? 138)
                     let shadowCeiling = min(interiorP25 - 20, bgUpper + 32)
@@ -2249,22 +2419,22 @@ public final class VisionProPipeline: @unchecked Sendable {
                         return Int(tmp[tmp.count / 2])
                     }
                     if topRow > 1 {
-                        for _ in 0..<maxShadowRows where topRow + 8 < bottomRow && rowMedianLuma(topRow) < shadowCeiling {
+                        for _ in 0..<maxShadowRows where topRow + 8 < bottomRow && !rowHasTightContent(topRow) && rowMedianLuma(topRow) < shadowCeiling {
                             topRow += 1
                         }
                     }
                     if bottomRow < sh - 2 {
-                        for _ in 0..<maxShadowRows where bottomRow - 8 > topRow && rowMedianLuma(bottomRow) < shadowCeiling {
+                        for _ in 0..<maxShadowRows where bottomRow - 8 > topRow && !rowHasTightContent(bottomRow) && rowMedianLuma(bottomRow) < shadowCeiling {
                             bottomRow -= 1
                         }
                     }
                     if leftCol > 1 {
-                        for _ in 0..<maxShadowCols where leftCol + 8 < rightCol && colMedianLuma(leftCol) < shadowCeiling {
+                        for _ in 0..<maxShadowCols where leftCol + 8 < rightCol && !colHasTightContent(leftCol) && colMedianLuma(leftCol) < shadowCeiling {
                             leftCol += 1
                         }
                     }
                     if rightCol < sw - 2 {
-                        for _ in 0..<maxShadowCols where rightCol - 8 > leftCol && colMedianLuma(rightCol) < shadowCeiling {
+                        for _ in 0..<maxShadowCols where rightCol - 8 > leftCol && !colHasTightContent(rightCol) && colMedianLuma(rightCol) < shadowCeiling {
                             rightCol -= 1
                         }
                     }
@@ -2281,12 +2451,83 @@ public final class VisionProPipeline: @unchecked Sendable {
             return nil
         }
 
-        let bevelInsetPx = max(2, Int((Double(max(75, dpi)) * 1.4 / 25.4).rounded()))
+        // Adaptive bevel cleanup: only step inward (up to 1.4 mm) across edge rows/cols that STILL exhibit
+        // neutral gray bevel fringe (< cleanPaperFloor) and contain zero tight ink or colored graphics.
+        let cleanPaperFloor = max(175, interiorPaperP25 - 12)
+        let maxBevelRows = max(1, min(6, Int((Double(max(75, dpi)) * 1.4 / 25.4 / scaleY).rounded())))
+        let maxBevelCols = max(1, min(6, Int((Double(max(75, dpi)) * 1.4 / 25.4 / scaleX).rounded())))
 
-        var pxLeft = Int((Double(leftCol) * scaleX).rounded(.up)) + (didTrimLeft ? bevelInsetPx : 0)
-        var pxRight = Int((Double(rightCol + 1) * scaleX).rounded(.down)) - (didTrimRight ? bevelInsetPx : 0)
-        var pxTop = Int((Double(topRow) * scaleY).rounded(.up)) + (didTrimTop ? bevelInsetPx : 0)
-        var pxBottom = Int((Double(bottomRow + 1) * scaleY).rounded(.down)) - (didTrimBottom ? bevelInsetPx : 0)
+        func rowHasBevelFringe(_ r: Int) -> Bool {
+            if rowHasTightContent(r) { return false }
+            let span = max(1, rightCol - leftCol + 1)
+            let rowBase = r * sw
+            var fringe = 0
+            for x in leftCol...rightCol where Int(luma[rowBase + x]) < cleanPaperFloor {
+                fringe += 1
+            }
+            return fringe * 100 > span * 8
+        }
+
+        func colHasBevelFringe(_ c: Int) -> Bool {
+            if colHasTightContent(c) { return false }
+            let span = max(1, bottomRow - topRow + 1)
+            var fringe = 0
+            for y in topRow...bottomRow where Int(luma[y * sw + c]) < cleanPaperFloor {
+                fringe += 1
+            }
+            return fringe * 100 > span * 8
+        }
+
+        if didTrimTop {
+            for _ in 0..<maxBevelRows where topRow + 8 < bottomRow && rowHasBevelFringe(topRow) {
+                topRow += 1
+            }
+        }
+        if didTrimBottom {
+            for _ in 0..<maxBevelRows where bottomRow - 8 > topRow && rowHasBevelFringe(bottomRow) {
+                bottomRow -= 1
+            }
+        }
+        if didTrimLeft {
+            for _ in 0..<maxBevelCols where leftCol + 8 < rightCol && colHasBevelFringe(leftCol) {
+                leftCol += 1
+            }
+        }
+        if didTrimRight {
+            for _ in 0..<maxBevelCols where rightCol - 8 > leftCol && colHasBevelFringe(rightCol) {
+                rightCol -= 1
+            }
+        }
+
+        func rowMinLuma(_ r: Int) -> Int {
+            var m = 255
+            let rowBase = r * sw
+            for x in leftCol...rightCol {
+                let v = Int(luma[rowBase + x])
+                if v < m { m = v }
+            }
+            return m
+        }
+        func colMinLuma(_ c: Int) -> Int {
+            var m = 255
+            for y in topRow...bottomRow {
+                let v = Int(luma[y * sw + c])
+                if v < m { m = v }
+            }
+            return m
+        }
+
+        let subGuardX = (scaleX > 1.2) ? min(3, Int(scaleX.rounded(.down))) : 0
+        let subGuardY = (scaleY > 1.2) ? min(3, Int(scaleY.rounded(.down))) : 0
+        let leftInset = (didTrimLeft && subGuardX > 0 && !colHasTightContent(leftCol) && !colHasTightContent(min(sw - 1, leftCol + 1)) && colMinLuma(leftCol) < cleanPaperFloor) ? subGuardX : 0
+        let rightInset = (didTrimRight && subGuardX > 0 && !colHasTightContent(rightCol) && !colHasTightContent(max(0, rightCol - 1)) && colMinLuma(rightCol) < cleanPaperFloor) ? subGuardX : 0
+        let topInset = (didTrimTop && subGuardY > 0 && !rowHasTightContent(topRow) && !rowHasTightContent(min(sh - 1, topRow + 1)) && rowMinLuma(topRow) < cleanPaperFloor) ? subGuardY : 0
+        let bottomInset = (didTrimBottom && subGuardY > 0 && !rowHasTightContent(bottomRow) && !rowHasTightContent(max(0, bottomRow - 1)) && rowMinLuma(bottomRow) < cleanPaperFloor) ? subGuardY : 0
+
+        var pxLeft = Int((Double(leftCol) * scaleX).rounded(.up)) + leftInset
+        var pxRight = Int((Double(rightCol + 1) * scaleX).rounded(.down)) - rightInset
+        var pxTop = Int((Double(topRow) * scaleY).rounded(.up)) + topInset
+        var pxBottom = Int((Double(bottomRow + 1) * scaleY).rounded(.down)) - bottomInset
 
         pxLeft = max(0, min(fullW - 48, pxLeft))
         pxRight = max(pxLeft + 48, min(fullW, pxRight))

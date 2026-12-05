@@ -3,7 +3,7 @@ import CoreGraphics
 import ImageIO
 
 public enum DS785WCLIVersion {
-    public static let current = "1.2.0"
+    public static let current = "1.2.1"
 }
 
 /// Structured command-line arguments with strict separation between boolean flags and key-value options

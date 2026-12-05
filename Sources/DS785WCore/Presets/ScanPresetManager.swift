@@ -207,7 +207,7 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
                 enableSoftwareDeskew: true,
                 bleedThroughSuppression: true,
                 bleedThroughStrength: 0.22,
-                edgeCleanupPx: 8,
+                edgeCleanupPx: 0,
                 skipBlankPagesSoftware: true,
                 enableVisionOCR: true,
                 pdfJPEGCompressionQuality: 0.85,
@@ -392,7 +392,7 @@ public final class ScanPresetStore {
                             if decoded.presets[idx].scanParameters.colorMode == .color24 {
                                 decoded.presets[idx].scanParameters.colorMode = .autoColor
                             }
-                            decoded.presets[idx].postProcessing.edgeCleanupPx = 8
+                            decoded.presets[idx].postProcessing.edgeCleanupPx = 0
                             if decoded.presets[idx].postProcessing.pdfJPEGCompressionQuality >= 0.86 {
                                 decoded.presets[idx].postProcessing.pdfJPEGCompressionQuality = 0.85
                             }

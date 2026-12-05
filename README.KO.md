@@ -26,7 +26,7 @@
 - 차단될 때는 `.pkg` 파일을 **우클릭 → 열기**로 실행하거나, 터미널에서 아래
   명령으로 설치할 수 있습니다:
   ```sh
-  sudo installer -pkg ~/Downloads/DS-785W-1.2.0.pkg -target /
+  sudo installer -pkg ~/Downloads/DS-785W-1.2.1.pkg -target /
   ```
 - 백그라운드 데몬, 로그인 항목, 커널 확장은 설치하지 않습니다.
 
@@ -107,7 +107,7 @@ make test
 # 릴리스 앱 및 CLI 빌드
 make build
 
-# 한/영 유니버설 .pkg 설치 파일 빌드 (build/DS-785W-1.2.0.pkg 생성)
+# 한/영 유니버설 .pkg 설치 파일 빌드 (build/DS-785W-1.2.1.pkg 생성)
 make pkg
 
 # 로컬 설치 / 제거

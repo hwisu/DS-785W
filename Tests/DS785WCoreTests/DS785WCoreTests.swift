@@ -1667,13 +1667,129 @@ final class DS785WCoreTests: XCTestCase {
         let ug18Image = ugCtx.makeImage()!
         let linearBGLF = PlatenBGLevel(red: 100, redWidth: 29, green: 109, greenWidth: 29, blue: 112, blueWidth: 31, mono: 106, monoWidth: 29)
         let ugCropped = VisionProPipeline.cropToPaperSheet(ug18Image, dpi: 300, platenBG: linearBGLF)
-        // 520x700 sheet minus 1.4 mm (17 px) bevel trim per side at 300 dpi -> ~486x666 px
+        // Content-safe adaptive bevel trim preserves crisp 520x700 sheet edges without unconditional 1.4 mm shaving
         XCTAssertLessThan(ugCropped.width, 530, "UG18 gray platen borders must be cropped even with linear BGLF hint (got \(ugCropped.width))")
-        XCTAssertGreaterThan(ugCropped.width, 475)
+        XCTAssertGreaterThan(ugCropped.width, 510, "Crisp UG18 sheet width must not be over-trimmed (got \(ugCropped.width))")
         XCTAssertLessThan(ugCropped.height, 710, "UG18 gray top/bottom platen borders must be cropped (got \(ugCropped.height))")
-        XCTAssertGreaterThan(ugCropped.height, 655)
+        XCTAssertGreaterThan(ugCropped.height, 690, "Crisp UG18 sheet height must not be over-trimmed (got \(ugCropped.height))")
 
         session.close()
+    }
+
+    func testTightMarginAndFullBleedPagesAreNeverClippedByEdgeTrim() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ds785w-tight-edge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        // 1. Tight receipt/form border just 2 px (0.17 mm @300dpi) inside all 4 edges of a 520x700 sheet in a 600x800 overscan frame
+        let w = 600, h = 800
+        var px = [UInt8](repeating: 255, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let inSheet = (x >= 40 && x < 560 && y >= 50 && y < 750)
+                let isTightInk = inSheet && (
+                    (x >= 42 && x <= 44 && y >= 120 && y < 680) ||
+                    (x >= 555 && x <= 557 && y >= 120 && y < 680) ||
+                    (y >= 52 && y <= 54 && x >= 100 && x < 500) ||
+                    (y >= 745 && y <= 747 && x >= 100 && x < 500)
+                )
+                let off = (y * w + x) * 4
+                if isTightInk {
+                    px[off] = 20; px[off + 1] = 20; px[off + 2] = 20
+                } else if inSheet {
+                    px[off] = 236; px[off + 1] = 236; px[off + 2] = 234
+                } else {
+                    px[off] = 106; px[off + 1] = 108; px[off + 2] = 110
+                }
+                px[off + 3] = 255
+            }
+        }
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let tightRaw = CGContext(
+            data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!.makeImage()!
+
+        let croppedTight = VisionProPipeline.cropToPaperSheet(tightRaw, dpi: 300)
+        XCTAssertGreaterThanOrEqual(croppedTight.width, 516, "Tight edge ink 2 px inside sheet must never be trimmed (got \(croppedTight.width))")
+        XCTAssertLessThanOrEqual(croppedTight.width, 524)
+        XCTAssertGreaterThanOrEqual(croppedTight.height, 696, "Tight top/bottom edge ink must never be trimmed (got \(croppedTight.height))")
+        XCTAssertLessThanOrEqual(croppedTight.height, 704)
+
+        var hqPreset = ScanPreset.builtInDefaults.first(where: { $0.id == "hq-600" })!
+        hqPreset.scanParameters.dpi = 300
+        hqPreset.postProcessing.enableVisionOCR = false
+        hqPreset.postProcessing.skipBlankPagesSoftware = false
+        hqPreset.outputRule.outputDirectory = tempDir.path
+        hqPreset.outputRule.format = .losslessPNGFolder
+        hqPreset.outputRule.filenameTemplate = "tight_receipt"
+        let runTight = hqPreset.resolvedForExecution()
+        let tightSummary = try VisionProPipeline().processAndSave(
+            pages: [ScannedPage(pageIndex: 1, paperSerial: 1, surface: .front, cgImage: tightRaw, dpi: 300)],
+            presetName: runTight.name,
+            scanParameters: runTight.scanParameters,
+            options: runTight.postProcessing,
+            routing: runTight.outputRule
+        )
+        guard let tightURL = tightSummary.savedURLs.first,
+              let tightSrc = CGImageSourceCreateWithURL(tightURL as CFURL, nil),
+              let tightOut = CGImageSourceCreateImageAtIndex(tightSrc, 0, nil) else {
+            XCTFail("Tight receipt output must be written")
+            return
+        }
+        // Verify all 4 tight edge ink strokes survived inside the outer 10 px of each edge
+        XCTAssertLessThan(sampleGrayscalePatchStats(tightOut, rect: CGRect(x: 0, y: 200, width: 10, height: 200)).min, 60, "Left tight ink must survive")
+        XCTAssertLessThan(sampleGrayscalePatchStats(tightOut, rect: CGRect(x: tightOut.width - 10, y: 200, width: 10, height: 200)).min, 60, "Right tight ink must survive")
+        XCTAssertLessThan(sampleGrayscalePatchStats(tightOut, rect: CGRect(x: 150, y: 0, width: 200, height: 10)).min, 60, "Top tight ink must survive")
+        XCTAssertLessThan(sampleGrayscalePatchStats(tightOut, rect: CGRect(x: 150, y: tightOut.height - 10, width: 200, height: 10)).min, 60, "Bottom tight ink must survive")
+
+        // 2. Full-bleed olive-gold chapter banner touching outermost pixels of a hardware-cropped page (must NOT get painted white)
+        let bw = 480, bh = 640
+        var bpx = [UInt8](repeating: 255, count: bw * bh * 4)
+        for y in 0..<bh {
+            let isBanner = y < 220
+            for x in 0..<bw {
+                let off = (y * bw + x) * 4
+                bpx[off] = isBanner ? 189 : 234
+                bpx[off + 1] = isBanner ? 179 : 234
+                bpx[off + 2] = isBanner ? 134 : 232
+                bpx[off + 3] = 255
+            }
+        }
+        let bannerRaw = CGContext(
+            data: &bpx, width: bw, height: bh, bitsPerComponent: 8, bytesPerRow: bw * 4,
+            space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!.makeImage()!
+
+        var bannerPreset = hqPreset
+        bannerPreset.outputRule.filenameTemplate = "fullbleed_banner"
+        let runBanner = bannerPreset.resolvedForExecution()
+        let bannerSummary = try VisionProPipeline().processAndSave(
+            pages: [ScannedPage(pageIndex: 1, paperSerial: 1, surface: .front, cgImage: bannerRaw, dpi: 300)],
+            presetName: runBanner.name,
+            scanParameters: runBanner.scanParameters,
+            options: runBanner.postProcessing,
+            routing: runBanner.outputRule
+        )
+        guard let bannerURL = bannerSummary.savedURLs.first,
+              let bannerSrc = CGImageSourceCreateWithURL(bannerURL as CFURL, nil),
+              let bannerOut = CGImageSourceCreateImageAtIndex(bannerSrc, 0, nil) else {
+            XCTFail("Full-bleed banner output must be written")
+            return
+        }
+        var outRGBA = [UInt8](repeating: 0, count: bannerOut.width * bannerOut.height * 4)
+        let outCtx = CGContext(
+            data: &outRGBA, width: bannerOut.width, height: bannerOut.height, bitsPerComponent: 8, bytesPerRow: bannerOut.width * 4,
+            space: sRGB, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        outCtx.draw(bannerOut, in: CGRect(x: 0, y: 0, width: bannerOut.width, height: bannerOut.height))
+        let topEdgeOff = (1 * bannerOut.width + bannerOut.width / 2) * 4
+        let topR = Int(outRGBA[topEdgeOff]), topB = Int(outRGBA[topEdgeOff + 2])
+        XCTAssertGreaterThanOrEqual(topR - topB, 30, "Full-bleed chapter banner at y=1 must retain olive-gold chroma instead of being painted white (R=\(topR), B=\(topB))")
+        let leftEdgeOff = (60 * bannerOut.width + 1) * 4
+        let leftR = Int(outRGBA[leftEdgeOff]), leftB = Int(outRGBA[leftEdgeOff + 2])
+        XCTAssertGreaterThanOrEqual(leftR - leftB, 30, "Full-bleed chapter banner at x=1 must retain olive-gold chroma (R=\(leftR), B=\(leftB))")
     }
 
     func testLosslessOutputCompressionJPEGAndOneBitPDF() throws {

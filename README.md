@@ -27,7 +27,7 @@ not affiliated with Seiko Epson Corporation.
 - To install when macOS prompts: **right-click the `.pkg` → Open**, or run in
   Terminal:
   ```sh
-  sudo installer -pkg ~/Downloads/DS-785W-1.2.0.pkg -target /
+  sudo installer -pkg ~/Downloads/DS-785W-1.2.1.pkg -target /
   ```
 - No background daemons, login items, or kernel extensions are installed.
 
@@ -110,7 +110,7 @@ make test
 # Build release app & CLI
 make build
 
-# Build universal bilingual .pkg installer (outputs build/DS-785W-1.2.0.pkg)
+# Build universal bilingual .pkg installer (outputs build/DS-785W-1.2.1.pkg)
 make pkg
 
 # Install or uninstall locally
