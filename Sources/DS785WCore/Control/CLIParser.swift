@@ -1,9 +1,11 @@
+import DocumentScanPipeline
 import Foundation
 import CoreGraphics
 import ImageIO
+import ScannerDriverKit
 
 public enum DS785WCLIVersion {
-    public static let current = "1.2.1"
+    public static let current = "1.3.0"
 }
 
 /// Structured command-line arguments with strict separation between boolean flags and key-value options
@@ -122,6 +124,13 @@ public struct CLIArguments: Sendable, Equatable {
                 case "d":
                     if index + 1 < args.count {
                         parsed.values["dpi"] = args[index + 1]
+                        index += 2
+                    } else {
+                        index += 1
+                    }
+                case "f":
+                    if index + 1 < args.count {
+                        parsed.values["format"] = args[index + 1]
                         index += 2
                     } else {
                         index += 1
@@ -442,18 +451,52 @@ public enum CLIParser {
         }
 
         // Output destination: support both `-o ~/Desktop` (directory) and `-o ~/Desktop/report.pdf` (exact file)
+        if let unitRaw = args.values["unit"]?.lowercased() {
+            switch unitRaw {
+            case "adf", "feeder":
+                preset.scanParameters.rawOverrides[ESCI2Key.functionalUnitType] = ScannerFunctionalUnit.adf.rawValue
+            case "flatbed", "fb", "platen":
+                preset.scanParameters.rawOverrides[ESCI2Key.functionalUnitType] = ScannerFunctionalUnit.flatbed.rawValue
+                preset.scanParameters.duplex = false
+                preset.scanParameters.maxPages = 1
+            default:
+                throw DS785WBridgeError.scanFailed(message: "지원하지 않는 --unit 값입니다 (adf|flatbed): \(unitRaw)")
+            }
+        }
+
+        if let fmtRaw = args.values["format"]?.lowercased() {
+            switch fmtRaw {
+            case "pdf":
+                preset.outputRule.format = .searchablePDF
+            case "png":
+                preset.outputRule.format = .losslessPNGFolder
+            case "jpg", "jpeg":
+                preset.outputRule.format = .jpegFolder
+            case "tif", "tiff":
+                preset.outputRule.format = .multiPageTIFF
+            default:
+                throw DS785WBridgeError.scanFailed(message: "지원하지 않는 --format 값입니다 (pdf|png|jpg|tiff): \(fmtRaw)")
+            }
+        }
+
         if let outRaw = args.values["out"], !outRaw.isEmpty {
             let expanded = (outRaw as NSString).expandingTildeInPath
-            if expanded.lowercased().hasSuffix(".pdf") {
+            let lower = expanded.lowercased()
+            if lower.hasSuffix(".pdf") {
                 let fileURL = URL(fileURLWithPath: expanded)
                 preset.outputRule.explicitOutputFilePath = fileURL.path
                 preset.outputRule.outputDirectory = fileURL.deletingLastPathComponent().path
+                preset.outputRule.format = .searchablePDF
+            } else if lower.hasSuffix(".tif") || lower.hasSuffix(".tiff") {
+                let fileURL = URL(fileURLWithPath: expanded)
+                preset.outputRule.explicitOutputFilePath = fileURL.path
+                preset.outputRule.outputDirectory = fileURL.deletingLastPathComponent().path
+                preset.outputRule.format = .multiPageTIFF
             } else {
                 preset.outputRule.outputDirectory = outRaw
                 preset.outputRule.explicitOutputFilePath = nil
             }
         }
-        preset.outputRule.format = .searchablePDF
 
         // CLI stays quiet by default (no Finder popup unless `--open` is explicitly passed)
         preset.outputRule.openInFinderAfterSave = args.flags.contains("open")

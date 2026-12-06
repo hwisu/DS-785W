@@ -1,6 +1,8 @@
 import CoreGraphics
 import CoreText
 import Foundation
+import ImageIO
+import ScannerDriverKit
 
 /// Focus crop regions for inspecting fine scan option effects at 1:1 pixel scale.
 public enum PreviewFocusRegion: String, CaseIterable, Identifiable, Sendable {
@@ -150,6 +152,278 @@ public enum OptionPreviewRenderer {
         }
     }
 
+    /// Renders `sampleDocument` rotated on a dark ADF backing to visually compare deskew modes:
+    /// - `angleDegrees != 0`: tilted paper sheet (deskew off).
+    /// - `angleDegrees == 0 && innerTiltDegrees != 0`: straightened paper border with slightly crooked print (`paper` mode).
+    /// - both `0`: straight paper and straight text (`paperAndContent` mode).
+    public static func renderSkewedSample(
+        angleDegrees: Double = 2.8,
+        innerTiltDegrees: Double = 0.0,
+        source: CGImage = sampleDocument
+    ) -> CGImage {
+        let w = sampleWidth, h = sampleHeight
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            return source
+        }
+
+        // Dark charcoal ADF backing so paper edges are unmistakable
+        ctx.setFillColor(CGColor(srgbRed: 0.24, green: 0.26, blue: 0.29, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+
+        let sheetW = CGFloat(w) * 0.88
+        let sheetH = CGFloat(h) * 0.86
+        let sheetRect = CGRect(x: -sheetW / 2, y: -sheetH / 2, width: sheetW, height: sheetH)
+
+        ctx.saveGState()
+        ctx.translateBy(x: CGFloat(w) / 2, y: CGFloat(h) / 2)
+        if abs(angleDegrees) > 0.01 {
+            ctx.rotate(by: CGFloat(-angleDegrees * .pi / 180.0))
+        }
+
+        // Subtle sheet shadow on backing
+        ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 8, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.45))
+        ctx.setFillColor(CGColor(srgbRed: 0.92, green: 0.915, blue: 0.90, alpha: 1))
+        ctx.fill(sheetRect)
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
+
+        // Clip to sheet rectangle, optionally rotating inner content for "paper-only" comparison
+        ctx.clip(to: sheetRect)
+        if abs(innerTiltDegrees) > 0.01 {
+            ctx.rotate(by: CGFloat(-innerTiltDegrees * .pi / 180.0))
+            let innerRect = sheetRect.insetBy(dx: -16, dy: -12)
+            ctx.draw(source, in: innerRect)
+        } else {
+            ctx.draw(source, in: sheetRect)
+        }
+
+        // Subtle crisp paper border
+        ctx.setStrokeColor(CGColor(srgbRed: 0.72, green: 0.72, blue: 0.70, alpha: 0.9))
+        ctx.setLineWidth(1.0)
+        ctx.stroke(sheetRect)
+        ctx.restoreGState()
+
+        return ctx.makeImage() ?? source
+    }
+
+    /// Real pixel-based before/after previews for ESC/I-2 registers that alter tonal curve, compression, color, or resolution.
+    public static func renderRegisterPixelPreview(
+        kind: ESCI2RegisterInfo.VisualKind,
+        inputValue: Int
+    ) -> (before: CGImage, beforeLabel: String, after: CGImage, afterLabel: String)? {
+        switch kind {
+        case .gammaCurve:
+            let patch = cropRect(sampleDocument, rect: CGRect(x: 18, y: 18, width: 416, height: 190))
+            let linear = applyGammaCurve(patch, exponent: 1.8)
+            let gamma22 = applyGammaCurve(patch, exponent: 0.82)
+            if inputValue == 3 {
+                return (
+                    before: patch,
+                    beforeLabel: "표준 4 (감마 1.8)",
+                    after: linear,
+                    afterLabel: "선택 3 (감마 1.0 선형 · 어두움)"
+                )
+            } else if inputValue == 0x22 {
+                return (
+                    before: linear,
+                    beforeLabel: "감마 1.0 (선형)",
+                    after: gamma22,
+                    afterLabel: "선택 34 (감마 2.2 · 밝음)"
+                )
+            } else {
+                return (
+                    before: linear,
+                    beforeLabel: "감마 1.0 (선형 · 어두움)",
+                    after: patch,
+                    afterLabel: "감마 1.8 (표준 · 자연스러움)"
+                )
+            }
+
+        case .jpegCompression:
+            // Focus on crisp text + red stamp so JPEG mosquito ringing is unmistakable
+            let patch = cropRect(sampleDocument, rect: CGRect(x: 18, y: 16, width: 410, height: 146))
+            let effectiveQ = (1...100).contains(inputValue) ? inputValue : 92
+            let afterImg = simulateJPEG(patch, quality: effectiveQ)
+            if effectiveQ >= 60 {
+                let lowImg = simulateJPEG(patch, quality: 20)
+                return (
+                    before: lowImg,
+                    beforeLabel: "낮은 품질 (20 · 글자 주변 번짐)",
+                    after: afterImg,
+                    afterLabel: "현재 품질 (\(effectiveQ) · 선명)"
+                )
+            } else {
+                let highImg = simulateJPEG(patch, quality: 98)
+                return (
+                    before: highImg,
+                    beforeLabel: "최고 품질 (98 · 원본 수준)",
+                    after: afterImg,
+                    afterLabel: "현재 품질 (\(effectiveQ) · 압축 노이즈)"
+                )
+            }
+
+        case .colorFormat:
+            // Crop showing black text, red form lines, blue handwriting, and red stamp
+            let patch = cropRect(sampleDocument, rect: CGRect(x: 18, y: 20, width: 412, height: 244))
+            switch inputValue {
+            case 0x0808:
+                return (
+                    before: patch,
+                    beforeLabel: "컬러 24bit (1800)",
+                    after: VisionProPipeline.convertToGray(patch),
+                    afterLabel: "회색조 8bit (2056)"
+                )
+            case 0x0801:
+                let mono = isp.applyCleanBinarization(VisionProPipeline.convertToGray(patch), threshold: 0.5, dpi: sampleDPI)
+                return (
+                    before: patch,
+                    beforeLabel: "컬러 24bit (1800)",
+                    after: mono,
+                    afterLabel: "흑백 1bit (2049)"
+                )
+            case 0x0108:
+                return (
+                    before: patch,
+                    beforeLabel: "컬러 24bit (1800)",
+                    after: extractSingleChannelGray(patch, channelIndex: 0),
+                    afterLabel: "빨강 채널 (264 · 빨간선 제거)"
+                )
+            case 0x0208:
+                return (
+                    before: patch,
+                    beforeLabel: "컬러 24bit (1800)",
+                    after: extractSingleChannelGray(patch, channelIndex: 1),
+                    afterLabel: "초록 채널 (520 · 초록선 제거)"
+                )
+            case 0x0408:
+                return (
+                    before: patch,
+                    beforeLabel: "컬러 24bit (1800)",
+                    after: extractSingleChannelGray(patch, channelIndex: 2),
+                    afterLabel: "파랑 채널 (1032 · 파란필기 제거)"
+                )
+            default:
+                return (
+                    before: VisionProPipeline.convertToGray(patch),
+                    beforeLabel: "회색조 8bit (2056)",
+                    after: patch,
+                    afterLabel: "컬러 24bit (1800 · 권장)"
+                )
+            }
+
+        case .resolutionDPI:
+            // Focus on math formula + fine print line so DPI sharpness is obvious
+            let patch = cropRect(sampleDocument, rect: CGRect(x: 20, y: 58, width: 292, height: 84))
+            let dpi = (50...600).contains(inputValue) ? inputValue : 300
+            if dpi >= 450 {
+                return (
+                    before: simulateResolution(patch, dpi: 150),
+                    beforeLabel: "150 dpi (작은 글씨 흐림)",
+                    after: patch,
+                    afterLabel: "\(dpi) dpi (작은 글씨 선명)"
+                )
+            } else {
+                return (
+                    before: patch,
+                    beforeLabel: "600 dpi 기준 (최고 선명도)",
+                    after: simulateResolution(patch, dpi: dpi),
+                    afterLabel: "\(dpi) dpi 예상 선명도"
+                )
+            }
+
+        default:
+            return nil
+        }
+    }
+
+    private static func cropRect(_ image: CGImage, rect: CGRect) -> CGImage {
+        let clamped = rect.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard clamped.width >= 16, clamped.height >= 16 else { return image }
+        return image.cropping(to: clamped) ?? image
+    }
+
+    private static func applyGammaCurve(_ image: CGImage, exponent: Double) -> CGImage {
+        guard var buf = VisionProPipeline.rgbaBuffer(image) else { return image }
+        var lut = [UInt8](repeating: 0, count: 256)
+        for i in 0..<256 {
+            let norm = Double(i) / 255.0
+            let mapped = pow(norm, exponent)
+            lut[i] = UInt8(max(0, min(255, Int((mapped * 255.0).rounded()))))
+        }
+        let count = buf.width * buf.height
+        for i in 0..<count {
+            let o = i * 4
+            buf.pixels[o] = lut[Int(buf.pixels[o])]
+            buf.pixels[o + 1] = lut[Int(buf.pixels[o + 1])]
+            buf.pixels[o + 2] = lut[Int(buf.pixels[o + 2])]
+        }
+        return VisionProPipeline.makeRGBImage(&buf.pixels, width: buf.width, height: buf.height) ?? image
+    }
+
+    private static func simulateJPEG(_ image: CGImage, quality: Int) -> CGImage {
+        let clamped = max(5, min(100, quality))
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, "public.jpeg" as CFString, 1, nil) else {
+            return image
+        }
+        let props: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: Double(clamped) / 100.0
+        ]
+        CGImageDestinationAddImage(dest, image, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest),
+              let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return image
+        }
+        return decoded
+    }
+
+    private static func extractSingleChannelGray(_ image: CGImage, channelIndex: Int) -> CGImage {
+        guard var buf = VisionProPipeline.rgbaBuffer(image) else { return image }
+        let idx = max(0, min(2, channelIndex))
+        let count = buf.width * buf.height
+        for i in 0..<count {
+            let o = i * 4
+            let v = buf.pixels[o + idx]
+            buf.pixels[o] = v
+            buf.pixels[o + 1] = v
+            buf.pixels[o + 2] = v
+        }
+        return VisionProPipeline.makeRGBImage(&buf.pixels, width: buf.width, height: buf.height) ?? image
+    }
+
+    private static func simulateResolution(_ image: CGImage, dpi: Int) -> CGImage {
+        let scale: CGFloat
+        switch dpi {
+        case ..<100: scale = 0.22
+        case 100..<180: scale = 0.34
+        case 180..<260: scale = 0.48
+        case 260..<420: scale = 0.68
+        default: return image
+        }
+        let w = image.width, h = image.height
+        let dw = max(12, Int((CGFloat(w) * scale).rounded()))
+        let dh = max(12, Int((CGFloat(h) * scale).rounded()))
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let info = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        guard let downCtx = CGContext(data: nil, width: dw, height: dh, bitsPerComponent: 8, bytesPerRow: dw * 4, space: cs, bitmapInfo: info) else {
+            return image
+        }
+        downCtx.interpolationQuality = .medium
+        downCtx.draw(image, in: CGRect(x: 0, y: 0, width: dw, height: dh))
+        guard let small = downCtx.makeImage(),
+              let upCtx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: info) else {
+            return image
+        }
+        upCtx.interpolationQuality = .low
+        upCtx.draw(small, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return upCtx.makeImage() ?? image
+    }
+
     /// Crops `image` to a `PreviewFocusRegion`, scaling proportionally if `image` differs from `560 x 380`.
     public static func crop(_ image: CGImage, focus: PreviewFocusRegion) -> CGImage {
         guard let canonical = focus.canonicalRect else { return image }
@@ -281,20 +555,24 @@ public enum OptionPreviewRenderer {
     private static func makeSampleDocument() -> CGImage {
         let w = sampleWidth, h = sampleHeight
         let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        let ctx = CGContext(
+        guard let ctx = CGContext(
             data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs,
             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        )!
+        ) else {
+            preconditionFailure("Failed to allocate sRGB bitmap context for OptionPreviewRenderer sample document")
+        }
         // CoreGraphics origin is bottom-left; helpers take top-left coordinates.
         func top(_ y: CGFloat) -> CGFloat { CGFloat(h) - y }
 
         // 1. Realistic DS-785W raw CIS paper: subtle spine shadow on bottom-left (~211) -> natural raw white (~231)
-        let paper = CGGradient(
+        guard let paper = CGGradient(
             colorsSpace: cs,
             colors: [CGColor(srgbRed: 0.835, green: 0.828, blue: 0.806, alpha: 1),
                      CGColor(srgbRed: 0.912, green: 0.908, blue: 0.894, alpha: 1)] as CFArray,
             locations: [0, 1]
-        )!
+        ) else {
+            preconditionFailure("Failed to create sRGB paper gradient for OptionPreviewRenderer sample document")
+        }
         ctx.drawLinearGradient(paper, start: CGPoint(x: 0, y: 0), end: CGPoint(x: CGFloat(w) * 0.55, y: CGFloat(h) * 0.7),
                                options: [.drawsAfterEndLocation])
 
@@ -402,7 +680,9 @@ public enum OptionPreviewRenderer {
         ctx.fillEllipse(in: CGRect(x: holeCenter.x - 31, y: holeCenter.y - 31, width: 62, height: 62))
 
         // 8. Sensor grain + dust specks (deterministic)
-        let img = ctx.makeImage()!
+        guard let img = ctx.makeImage() else {
+            preconditionFailure("Failed to render OptionPreviewRenderer sample CGImage")
+        }
         guard var buf = VisionProPipeline.rgbaBuffer(img) else { return img }
         var seed: UInt64 = 0x2545_F491_4F6C_DD1D
         func rnd() -> UInt32 {

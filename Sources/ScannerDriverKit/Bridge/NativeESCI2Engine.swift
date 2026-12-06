@@ -348,12 +348,193 @@ public enum ESCI2WireCodec {
 
 // MARK: - Transport Abstraction (IOKit USB Bulk, TCP 1865 ISPacket, and Unit-Test Mock)
 
+/// Measured live link latency & throughput metrics for dynamic buffer (`#BSZ`) and polling adaptation.
+public struct NetworkLinkMetrics: Equatable, Sendable {
+    public var rttMs: Double
+    public var throughputBytesPerSec: Double
+    public var stallCount: Int
+
+    public init(rttMs: Double = 12.0, throughputBytesPerSec: Double = 0.0, stallCount: Int = 0) {
+        self.rttMs = rttMs
+        self.throughputBytesPerSec = throughputBytesPerSec
+        self.stallCount = stallCount
+    }
+}
+
+/// Thread-safe per-host cache of measured Wi-Fi link speed so subsequent scans and background watchers
+/// start with optimal `#BSZ` and polling intervals immediately.
+public final class NetworkLinkMetricsCache: @unchecked Sendable {
+    public static let shared = NetworkLinkMetricsCache()
+    private let lock = NSLock()
+    private var entries: [String: NetworkLinkMetrics] = [:]
+
+    public func metrics(for host: String) -> NetworkLinkMetrics? {
+        let key = ObjCInvoke.sanitizeHost(host).lowercased()
+        guard !key.isEmpty else { return nil }
+        return lock.withLock { entries[key] }
+    }
+
+    public func record(host: String, metrics: NetworkLinkMetrics) {
+        let key = ObjCInvoke.sanitizeHost(host).lowercased()
+        guard !key.isEmpty else { return }
+        lock.withLock { entries[key] = metrics }
+    }
+
+    public func recordFailure(for host: String) {
+        let key = ObjCInvoke.sanitizeHost(host).lowercased()
+        guard !key.isEmpty else { return }
+        lock.withLock {
+            var cur = entries[key] ?? NetworkLinkMetrics(rttMs: 25.0, throughputBytesPerSec: 0, stallCount: 0)
+            cur.stallCount = min(10, cur.stallCount + 1)
+            cur.rttMs = min(120.0, max(cur.rttMs * 1.25, 35.0))
+            entries[key] = cur
+        }
+    }
+
+    public func clearFailureStalls(for host: String, observedRTTMs: Double? = nil) {
+        let key = ObjCInvoke.sanitizeHost(host).lowercased()
+        guard !key.isEmpty else { return }
+        lock.withLock {
+            var cur = entries[key] ?? NetworkLinkMetrics(rttMs: observedRTTMs ?? 12.0, throughputBytesPerSec: 0, stallCount: 0)
+            cur.stallCount = 0
+            if let rtt = observedRTTMs, rtt > 0 {
+                cur.rttMs = (cur.rttMs * 0.7) + (rtt * 0.3)
+            }
+            entries[key] = cur
+        }
+    }
+}
+
+/// Dynamically computes `#BSZ` transfer chunk size, in-scan `IMG `/`BUSY` polling delay,
+/// and background eSCL watch cadence from real measured network speed and RTT.
+public enum AdaptiveTransferTuner {
+    private static let networkBufferTiers: [Int] = [16_384, 32_768, 65_536, 131_072, 262_144]
+
+    public static func recommendedBufferSize(isNetwork: Bool, metrics: NetworkLinkMetrics) -> Int {
+        guard isNetwork else { return 1_048_576 } // USB 2.0/3.0 keeps full 1 MB bulk chunks
+
+        var tierIndex: Int
+        if metrics.throughputBytesPerSec > 0 {
+            // Target ~35 ms wire flight time per chunk so Wi-Fi retransmits never cause long head-of-line stalls.
+            let targetBytes = metrics.throughputBytesPerSec * 0.035
+            tierIndex = 0
+            for (idx, size) in networkBufferTiers.enumerated() {
+                if Double(size) <= targetBytes {
+                    tierIndex = idx
+                }
+            }
+            if metrics.rttMs > 30.0 || metrics.stallCount > 0 {
+                tierIndex = max(0, tierIndex - 1)
+            }
+        } else {
+            // Initial scan before pixel chunks arrive: size from measured connect/handshake RTT.
+            if metrics.rttMs <= 5.0 {
+                tierIndex = 3 // 128 KB (promotes to 256 KB once > 6 MB/s throughput is measured)
+            } else if metrics.rttMs <= 18.0 {
+                tierIndex = 2 // 64 KB
+            } else if metrics.rttMs <= 45.0 {
+                tierIndex = 1 // 32 KB
+            } else {
+                tierIndex = 0 // 16 KB
+            }
+            if metrics.stallCount > 0 {
+                tierIndex = max(0, tierIndex - 1)
+            }
+        }
+        return networkBufferTiers[tierIndex]
+    }
+
+    /// Dynamically adapts hardware `#JPG` quality over Wi-Fi so 600 dpi scans don't saturate DS-785W SDRAM
+    /// with 20+ MB/side Q98 sensor-noise streams while preserving full Q96–98 fidelity over USB.
+    public static func recommendedHardwareJPEGQuality(
+        requested: Int,
+        isMacDirect: Bool,
+        targetDPI: Int,
+        hwDPI: Int,
+        isNetwork: Bool,
+        metrics: NetworkLinkMetrics
+    ) -> Int {
+        if !isNetwork {
+            if isMacDirect {
+                return targetDPI > hwDPI ? max(98, min(100, requested)) : max(96, min(98, requested))
+            }
+            return max(1, min(100, requested))
+        }
+        if isMacDirect && hwDPI >= 600 {
+            if metrics.stallCount > 0
+                || (metrics.throughputBytesPerSec > 0 && metrics.throughputBytesPerSec < 2_000_000)
+                || metrics.rttMs > 30.0 {
+                return 86
+            }
+            if metrics.throughputBytesPerSec >= 6_000_000
+                || (metrics.throughputBytesPerSec <= 0 && metrics.rttMs <= 6.0) {
+                return 92
+            }
+            return 90
+        }
+        let base = max(1, min(100, requested))
+        if metrics.stallCount > 1 || (metrics.throughputBytesPerSec > 0 && metrics.throughputBytesPerSec < 1_500_000) {
+            return min(base, 85)
+        }
+        return base
+    }
+
+    public static func recommendedPollDelay(
+        isNetwork: Bool,
+        metrics: NetworkLinkMetrics,
+        consecutiveEmptyPolls: Int
+    ) -> TimeInterval {
+        guard isNetwork else {
+            return consecutiveEmptyPolls >= 20 ? 0.004 : 0.0015
+        }
+        let baseMs = max(6.0, min(65.0, metrics.rttMs * 0.85))
+        let multiplier: Double = {
+            if consecutiveEmptyPolls < 6 { return 1.0 }
+            if consecutiveEmptyPolls < 16 { return 1.5 }
+            return 2.2
+        }()
+        return min(0.080, (baseMs * multiplier) / 1000.0)
+    }
+
+    public static func recommendedBackgroundWatchInterval(
+        baseSeconds: Double,
+        metrics: NetworkLinkMetrics?
+    ) -> Double {
+        let base = max(1.5, baseSeconds)
+        guard let m = metrics else { return base }
+        if m.stallCount > 0 || m.rttMs > 45.0 {
+            return min(8.0, max(base * 2.0, 4.5))
+        }
+        if m.rttMs > 20.0 {
+            return min(6.0, base * 1.4)
+        }
+        return base
+    }
+}
+
+public enum USBPushScanEvent: Equatable, Sendable {
+    case none
+    case scanRequested(buttonID: Int)
+    case stopRequested
+    case statusChanged
+    case disconnected
+}
+
 public protocol ESCI2ByteTransport: AnyObject {
     var isNetworkTransport: Bool { get }
+    var currentLinkMetrics: NetworkLinkMetrics { get }
     func open() throws
     func close()
     func write(_ data: Data, committedReadLength: Int) throws
     func read(exact length: Int) throws -> Data
+    func readInterrupt(maxLength: Int, timeoutMs: UInt32) throws -> Data?
+}
+
+public extension ESCI2ByteTransport {
+    var currentLinkMetrics: NetworkLinkMetrics {
+        NetworkLinkMetrics(rttMs: isNetworkTransport ? 12.0 : 1.0, throughputBytesPerSec: 0, stallCount: 0)
+    }
+    func readInterrupt(maxLength: Int, timeoutMs: UInt32) throws -> Data? { nil }
 }
 
 /// Pure-macOS IOKit USB bulk transport (`0x04B8:0x01A3`, Vendor-Specific Interface 0).
@@ -372,16 +553,18 @@ public final class NativeIOKitUSBTransport: ESCI2ByteTransport {
 
     public func open() throws {
         guard handle == nil else { return }
-        var errCode: Int32 = 0
-        guard let h = ds785w_usb_open(
-            DS785WConstants.vendorID,
-            DS785WConstants.productID,
-            locationID,
-            &errCode
-        ) else {
-            throw DS785WBridgeError.scannerOpenFailed(code: errCode != 0 ? errCode : 203)
+        var lastErrCode: Int32 = 203
+        for profile in ScannerModelRegistry.shared.usbProfiles {
+            var errCode: Int32 = 0
+            if let h = ds785w_usb_open(profile.vendorID, profile.productID, locationID, &errCode) {
+                handle = h
+                return
+            }
+            if errCode != 0 {
+                lastErrCode = errCode
+            }
         }
-        handle = h
+        throw DS785WBridgeError.scannerOpenFailed(code: lastErrCode)
     }
 
     public func close() {
@@ -415,9 +598,32 @@ public final class NativeIOKitUSBTransport: ESCI2ByteTransport {
         }
         return buf
     }
+
+    public var hasInterruptPipe: Bool {
+        guard let h = handle else { return false }
+        return ds785w_usb_has_interrupt_pipe(h) != 0
+    }
+
+    public func readInterrupt(maxLength: Int, timeoutMs: UInt32) throws -> Data? {
+        guard let h = handle else { throw DS785WBridgeError.interfaceOpenFailed(code: 203) }
+        guard maxLength > 0 else { return nil }
+        var buf = Data(count: maxLength)
+        var ioLen = UInt32(maxLength)
+        let rc: Int32 = buf.withUnsafeMutableBytes { raw in
+            ds785w_usb_read_interrupt(h, raw.baseAddress, &ioLen, timeoutMs)
+        }
+        if rc == 0 && ioLen > 0 {
+            return Data(buf.prefix(Int(ioLen)))
+        }
+        if rc == 1 {
+            return nil // Clean timeout with no interrupt packet
+        }
+        throw DS785WBridgeError.scannerOpenFailed(code: 202)
+    }
 }
 
-/// Pure-macOS TCP port 1865 `ISPacket` transport (TLS-first with automatic plain-TCP fallback).
+/// Pure-macOS TCP port 1865 `ISPacket` transport with single-socket Plain/TLS auto-detection
+/// and live EWMA RTT + throughput measurement for dynamic buffer & polling adaptation.
 /// Requires zero Epson drivers or frameworks.
 public final class NativeISNetworkTransport: ESCI2ByteTransport {
     public let isNetworkTransport = true
@@ -430,10 +636,23 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
     private var committedReadLength: Int = 0
     private var receiveOverflow = Data()
     private var isOpen = false
+    private var pendingAsyncEventByte: UInt8?
+    private var linkMetrics: NetworkLinkMetrics
+    private var lastWriteTimestamp: CFAbsoluteTime = 0
+
+    public var currentLinkMetrics: NetworkLinkMetrics { linkMetrics }
+
+    public func consumeAsyncEventByte() -> UInt8? {
+        defer { pendingAsyncEventByte = nil }
+        return pendingAsyncEventByte
+    }
 
     public init(host: String, port: UInt16 = DS785WConstants.esciNetworkPort) {
-        self.host = ObjCInvoke.sanitizeHost(host)
+        let cleanHost = ObjCInvoke.sanitizeHost(host)
+        self.host = cleanHost
         self.port = port
+        self.linkMetrics = NetworkLinkMetricsCache.shared.metrics(for: cleanHost)
+            ?? NetworkLinkMetrics(rttMs: 12.0, throughputBytesPerSec: 0, stallCount: 0)
     }
 
     deinit { close() }
@@ -442,9 +661,22 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
         if isOpen { return }
         guard !host.isEmpty else { throw DS785WBridgeError.interfaceInitFailed("빈 호스트 주소") }
 
-        // Try TLS first (accepting scanner's self-signed cert), then fall back to plain TCP on port 1865.
+        // Single-socket plain-TCP vs TLS auto-detection:
+        // DS-family scanners (DS-785W / DS-575W / FF-680W) speak plain TCP on port 1865 and send
+        // an unsolicited "IS" (0x49 0x53) 0x8000 welcome immediately upon connect. Peeking before
+        // sending any TLS ClientHello prevents wedging/RST-ing the scanner's single-client socket.
+        let (fd, connectRTTMs) = try Self.connectTCP(host: host, port: port, timeoutSeconds: 8)
+        updateRTT(connectRTTMs)
+
+        let serverSpokeISMagic = Self.peekISMagic(fd: fd, waitMs: 350)
+        if serverSpokeISMagic {
+            try handshakeOnConnectedSocket(fd: fd, useTLS: false)
+            return
+        }
+
+        // Server remained silent waiting for client TLS ClientHello -> try TLS on this socket.
         do {
-            try connectAndHandshake(useTLS: true)
+            try handshakeOnConnectedSocket(fd: fd, useTLS: true)
             return
         } catch let err as DS785WBridgeError {
             if case .scannerOpenFailed(304) = err { throw err }
@@ -453,11 +685,14 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
             closeStreamsOnly()
         }
 
-        try connectAndHandshake(useTLS: false)
+        // Fallback to a fresh plain-TCP connection after brief 150ms settle if slow plain server missed peek window.
+        Thread.sleep(forTimeInterval: 0.15)
+        let (fallbackFD, fallbackRTT) = try Self.connectTCP(host: host, port: port, timeoutSeconds: 8)
+        updateRTT(fallbackRTT)
+        try handshakeOnConnectedSocket(fd: fallbackFD, useTLS: false)
     }
 
-    private func connectAndHandshake(useTLS: Bool) throws {
-        let fd = try Self.connectTCP(host: host, port: port, timeoutSeconds: 8)
+    private func handshakeOnConnectedSocket(fd: Int32, useTLS: Bool) throws {
         var rUnmanaged: Unmanaged<CFReadStream>?
         var wUnmanaged: Unmanaged<CFWriteStream>?
         CFStreamCreatePairWithSocket(kCFAllocatorDefault, fd, &rUnmanaged, &wUnmanaged)
@@ -472,7 +707,7 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
 
         if useTLS {
             let sslOpts: [CFString: Any] = [
-                kCFStreamSSLValidatesCertificateChain: kCFBooleanFalse!
+                kCFStreamSSLValidatesCertificateChain: NSNumber(value: false)
             ]
             let secLevelKey = CFStreamPropertyKey(rawValue: kCFStreamPropertySocketSecurityLevel)
             let sslSettingsKey = CFStreamPropertyKey(rawValue: kCFStreamPropertySSLSettings)
@@ -502,17 +737,51 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
             throw DS785WBridgeError.scannerOpenFailed(code: 304)
         }
 
-        // 2. Send startJob (cmd = 0x21, dataType = 0x00)
+        // 2. Send startJob (cmd = 0x21, dataType = 0x00) and measure exact lock RTT
         let startPayload: Data = (serverInfo & 0x10) != 0
             ? Data([0x01, 0xA0, 0x04, 0x00, 0x00, 0x01, 0x2C]) // 300s timeout TLV
             : Data()
+        let lockStart = CFAbsoluteTimeGetCurrent()
         try writeISPacket(cmd: 0x21, dataType: 0x00, payload: startPayload)
 
         let reply = try readNonAsyncISPacket()
+        let lockRTTMs = (CFAbsoluteTimeGetCurrent() - lockStart) * 1000.0
+        updateRTT(lockRTTMs)
         guard reply.cmd == 0xA1, reply.payload.first == 0x06 else {
             throw DS785WBridgeError.scannerOpenFailed(code: 101)
         }
+        linkMetrics.stallCount = 0
+        NetworkLinkMetricsCache.shared.record(host: host, metrics: linkMetrics)
         isOpen = true
+    }
+
+    private func updateRTT(_ sampleMs: Double) {
+        guard sampleMs > 0.1 && sampleMs < 5000.0 else { return }
+        if linkMetrics.rttMs <= 0 {
+            linkMetrics.rttMs = sampleMs
+        } else {
+            linkMetrics.rttMs = (linkMetrics.rttMs * 0.70) + (sampleMs * 0.30)
+        }
+    }
+
+    private func updateThroughput(bytes: Int, elapsedSeconds: Double) {
+        guard bytes >= 4096 && elapsedSeconds > 0.0002 else { return }
+        let sampleBps = Double(bytes) / elapsedSeconds
+        if linkMetrics.throughputBytesPerSec <= 0 {
+            linkMetrics.throughputBytesPerSec = sampleBps
+        } else {
+            linkMetrics.throughputBytesPerSec = (linkMetrics.throughputBytesPerSec * 0.65) + (sampleBps * 0.35)
+        }
+        NetworkLinkMetricsCache.shared.record(host: host, metrics: linkMetrics)
+    }
+
+    private static func peekISMagic(fd: Int32, waitMs: Int32) -> Bool {
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let rc = poll(&pfd, 1, waitMs)
+        guard rc > 0, (pfd.revents & Int16(POLLIN)) != 0 else { return false }
+        var peek = [UInt8](repeating: 0, count: 2)
+        let n = Darwin.recv(fd, &peek, 2, MSG_PEEK)
+        return n >= 2 && peek[0] == 0x49 && peek[1] == 0x53
     }
 
     public func close() {
@@ -542,6 +811,7 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
         appendBE32(UInt32(data.count), to: &payload)
         appendBE32(UInt32(max(0, expectedRead)), to: &payload)
         payload.append(data)
+        lastWriteTimestamp = CFAbsoluteTimeGetCurrent()
         try writeISPacket(cmd: 0x20, dataType: 0x00, payload: payload)
         if expectedRead > 0 {
             self.committedReadLength = expectedRead
@@ -551,13 +821,17 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
     public func read(exact length: Int) throws -> Data {
         guard length > 0 else { return Data() }
 
+        let readStart = CFAbsoluteTimeGetCurrent()
+        let wasPureRead: Bool
         if committedReadLength > 0 {
             committedReadLength = max(0, committedReadLength - length)
+            wasPureRead = false
         } else {
             var req = Data(capacity: 8)
             appendBE32(0, to: &req)
             appendBE32(UInt32(length), to: &req)
             try writeISPacket(cmd: 0x20, dataType: 0x00, payload: req)
+            wasPureRead = true
         }
 
         var collected = Data(capacity: length)
@@ -570,6 +844,7 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
         while collected.count < length {
             let pkt = try readNonAsyncISPacket()
             guard pkt.cmd == 0xA0 else {
+                NetworkLinkMetricsCache.shared.recordFailure(for: host)
                 throw DS785WBridgeError.scannerOpenFailed(code: 202)
             }
             let need = length - collected.count
@@ -579,6 +854,14 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
                 collected.append(pkt.payload.prefix(need))
                 receiveOverflow.append(pkt.payload.dropFirst(need))
             }
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        if length <= 128 && !wasPureRead && lastWriteTimestamp > 0 {
+            updateRTT((now - lastWriteTimestamp) * 1000.0)
+            NetworkLinkMetricsCache.shared.record(host: host, metrics: linkMetrics)
+        } else if length >= 4096 {
+            updateThroughput(bytes: length, elapsedSeconds: now - readStart)
         }
         return collected
     }
@@ -595,7 +878,12 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
     private func readNonAsyncISPacket() throws -> (cmd: UInt8, dataType: UInt8, headerByte4: UInt8, payload: Data) {
         while true {
             let pkt = try readISPacket()
-            if pkt.cmd == 0x90 { continue } // ignore async push notification packets
+            if pkt.cmd == 0x90 {
+                if let eventByte = pkt.payload.first {
+                    pendingAsyncEventByte = eventByte
+                }
+                continue
+            }
             return pkt
         }
     }
@@ -609,7 +897,8 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
         let dataType = hdr[3]
         let byte4 = hdr[4]
         let payloadLen = (Int(hdr[6]) << 24) | (Int(hdr[7]) << 16) | (Int(hdr[8]) << 8) | Int(hdr[9])
-        guard payloadLen >= 0, payloadLen <= 64 * 1024 * 1024 else {
+        let maxAllowedPayload = (cmd == 0xA0) ? (2 * 1024 * 1024) : 65_536
+        guard payloadLen >= 0, payloadLen <= maxAllowedPayload else {
             throw DS785WBridgeError.scannerOpenFailed(code: 202)
         }
         let payload = payloadLen > 0 ? try readRawExact(payloadLen) : Data()
@@ -633,17 +922,20 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
 
     private func readRawExact(_ length: Int) throws -> Data {
         guard let rStream = readStream else { throw DS785WBridgeError.interfaceOpenFailed(code: 203) }
-        var out = Data(count: length)
-        try out.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            var got = 0
-            while got < length {
-                let n = CFReadStreamRead(rStream, base + got, length - got)
-                if n <= 0 {
-                    throw DS785WBridgeError.scannerOpenFailed(code: 202)
-                }
-                got += n
+        guard length > 0 else { return Data() }
+        let chunkCap = min(length, 65_536)
+        var out = Data(capacity: chunkCap)
+        var chunk = [UInt8](repeating: 0, count: chunkCap)
+        while out.count < length {
+            let want = min(chunkCap, length - out.count)
+            let n = chunk.withUnsafeMutableBufferPointer { buf -> CFIndex in
+                guard let base = buf.baseAddress else { return -1 }
+                return CFReadStreamRead(rStream, base, want)
             }
+            if n <= 0 {
+                throw DS785WBridgeError.scannerOpenFailed(code: 202)
+            }
+            out.append(contentsOf: chunk[0..<n])
         }
         return out
     }
@@ -657,7 +949,7 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
         ])
     }
 
-    private static func connectTCP(host: String, port: UInt16, timeoutSeconds: Int32) throws -> Int32 {
+    private static func connectTCP(host: String, port: UInt16, timeoutSeconds: Int32) throws -> (fd: Int32, connectRTTMs: Double) {
         var hints = addrinfo(
             ai_flags: 0,
             ai_family: AF_UNSPEC,
@@ -681,10 +973,12 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
             if fd >= 0 {
                 var one: Int32 = 1
                 setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
                 setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
 
                 let flags = fcntl(fd, F_GETFL, 0)
                 _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+                let t0 = CFAbsoluteTimeGetCurrent()
                 let rc = Darwin.connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen)
                 var connected = (rc == 0)
                 if !connected && errno == EINPROGRESS {
@@ -698,16 +992,18 @@ public final class NativeISNetworkTransport: ESCI2ByteTransport {
                     }
                 }
                 if connected {
+                    let rttMs = max(0.5, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
                     _ = fcntl(fd, F_SETFL, flags)
-                    var tv = timeval(tv_sec: 35, tv_usec: 0)
+                    var tv = timeval(tv_sec: 45, tv_usec: 0)
                     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-                    return fd
+                    return (fd, rttMs)
                 }
                 Darwin.close(fd)
             }
             cur = ai.pointee.ai_next
         }
+        NetworkLinkMetricsCache.shared.recordFailure(for: host)
         throw DS785WBridgeError.interfaceOpenFailed(code: 203)
     }
 }
@@ -752,6 +1048,38 @@ public final class NativeESCI2Session {
 
     // Cached device INFO / CAPA / STAT / Maintenance dictionaries
     private var productName: String = DS785WConstants.modelName
+    /// Product name explicitly reported by the scanner via ESC/I-2 `INFO` `#PRD` on the wire (`nil` if absent).
+    public private(set) var parsedWireProductName: String?
+    public var matchedModelProfile: ScannerModelProfile? {
+        ScannerModelRegistry.shared.matchingWireProfile(productName: parsedWireProductName)
+    }
+    public var isVerifiedScannerIdentity: Bool {
+        matchedModelProfile != nil || isVerifiedDS785WScanner
+    }
+    public var isVerifiedDS785WScanner: Bool {
+        guard let p = parsedWireProductName?.uppercased() else { return false }
+        return p.contains("785") || p.contains("ES02C2")
+    }
+
+    public func queryCapabilities() -> ScannerCapabilities {
+        let profile = matchedModelProfile
+        let units = profile?.supportedUnits ?? [.adf]
+        let sortedDPIs = Array(supportedXDPIs).sorted()
+        return ScannerCapabilities(
+            productName: productName,
+            firmwareVersion: firmwareVersion,
+            serialNumber: serialNumber,
+            supportedUnits: units,
+            opticalResolutions: sortedDPIs.isEmpty ? DS785WConstants.opticalResolutions : sortedDPIs,
+            maxADFWidthInches: Double(maxADFSizeInches.width),
+            maxADFHeightInches: Double(maxADFSizeInches.height),
+            supportsDuplex: adfCaps.isEmpty || adfCaps.contains("DPLX"),
+            supportsHardwareJPEG: supportedImageFormats.contains(1),
+            supportsUltrasonicDoubleFeed: adfCaps.isEmpty || adfCaps.contains("DFL1"),
+            supportsPushScan: true,
+            isVerifiedHardwareIdentity: isVerifiedScannerIdentity
+        )
+    }
     private var firmwareVersion: String = "-"
     private var serialNumber: String = "-"
     private var baseXDPI: Int = 600
@@ -790,12 +1118,17 @@ public final class NativeESCI2Session {
     private var supportsBrightness = false
     private var supportsContrast = false
     private var supportsThreshold = false
+    public private(set) var supportsPushScanReady = false
+    public private(set) var supportsPushButton = false
+    public private(set) var panelPushScanReady = false
+    private var pendingPushButtonID: Int?
 
     private var frontPlatenBG: PlatenBGLevel?
     private var backPlatenBG: PlatenBGLevel?
 
     // Cached status & maintenance values
     private var documentLoaded = false
+    public var cachedDocumentLoaded: Bool { documentLoaded }
     private var errorStatus = 0
     private var errorCode = 0
     private var sensorGlassStatus = 0
@@ -851,6 +1184,7 @@ public final class NativeESCI2Session {
         try xport.open()
         self.transport = xport
         self.isOpen = true
+        self.parsedWireProductName = nil
         self.maxBufferSize = xport.isNetworkTransport ? 262_144 : 1_048_576
 
         do {
@@ -888,12 +1222,17 @@ public final class NativeESCI2Session {
 
     public func close() {
         guard isOpen || transport != nil else { return }
+        if currentMode == 1 && panelPushScanReady {
+            _ = try? runCommand("SRDY", param: ESCI2WireCodec.encodeFourCC("#OFF"), maxBusyRetries: 5)
+            panelPushScanReady = false
+        }
         if currentMode != 0 {
             _ = try? sendFinalize()
         }
         transport?.close()
         transport = nil
         currentMode = 0
+        panelPushScanReady = false
         isOpen = false
         isCaptured = false
     }
@@ -904,6 +1243,10 @@ public final class NativeESCI2Session {
 
         if currentMode != 0 {
             let leavingMaint = (currentMode == 4)
+            if currentMode == 1 && panelPushScanReady {
+                _ = try? runCommand("SRDY", param: ESCI2WireCodec.encodeFourCC("#OFF"), maxBusyRetries: 5)
+                panelPushScanReady = false
+            }
             _ = try? sendFinalize()
             currentMode = 0
             if leavingMaint && xport.isNetworkTransport {
@@ -927,14 +1270,23 @@ public final class NativeESCI2Session {
         try xport.write(ESCI2WireCodec.encodeRequestHeader(command: "FIN ", paramLength: 0), committedReadLength: 64)
         let hdrData = try xport.read(exact: 64)
         currentMode = 0
+        panelPushScanReady = false
         return ESCI2WireCodec.parseReplyHeader(hdrData)
     }
 
     @discardableResult
-    private func runCommand(_ command: String, param: Data? = nil, maxBusyRetries: Int = 150) throws -> (ESCI2ReplyHeader, Data) {
+    private func runCommand(
+        _ command: String,
+        param: Data? = nil,
+        maxBusyRetries: Int = 150,
+        busyDeadlineSeconds: Double = 45.0
+    ) throws -> (ESCI2ReplyHeader, Data) {
         guard let xport = transport else { throw DS785WBridgeError.interfaceOpenFailed(code: 203) }
 
-        for _ in 0..<max(1, maxBusyRetries) {
+        let deadline = CFAbsoluteTimeGetCurrent() + max(2.0, busyDeadlineSeconds)
+        var attempt = 0
+        while attempt < max(1, maxBusyRetries) || (command == "IMG " && CFAbsoluteTimeGetCurrent() < deadline) {
+            attempt += 1
             if let param, !param.isEmpty {
                 let reqHdr = ESCI2WireCodec.encodeRequestHeader(command: command, paramLength: param.count)
                 try xport.write(reqHdr, committedReadLength: 0)
@@ -946,15 +1298,28 @@ public final class NativeESCI2Session {
 
             let rawReplyHdr = try xport.read(exact: 64)
             let hdr = ESCI2WireCodec.parseReplyHeader(rawReplyHdr)
+            let maxReplyBytes = (command == "IMG ") ? (2 * 1024 * 1024) : (256 * 1024)
+            guard hdr.dataLength >= 0, hdr.dataLength <= maxReplyBytes else {
+                throw DS785WBridgeError.scannerOpenFailed(code: 202)
+            }
             let payload = hdr.dataLength > 0 ? try xport.read(exact: hdr.dataLength) : Data()
 
             if let nrd = hdr.notReady {
                 if nrd == "BUSY" || nrd == "WUP " {
+                    if CFAbsoluteTimeGetCurrent() >= deadline {
+                        break
+                    }
                     let delay: TimeInterval = {
                         if command == "IMG " && nrd == "BUSY" {
-                            return xport.isNetworkTransport ? 0.008 : 0.0015
+                            return AdaptiveTransferTuner.recommendedPollDelay(
+                                isNetwork: xport.isNetworkTransport,
+                                metrics: xport.currentLinkMetrics,
+                                consecutiveEmptyPolls: attempt
+                            )
                         }
-                        return 0.10
+                        return xport.isNetworkTransport
+                            ? max(0.08, min(0.25, xport.currentLinkMetrics.rttMs * 2.0 / 1000.0))
+                            : 0.08
                     }()
                     Thread.sleep(forTimeInterval: delay)
                     continue
@@ -974,7 +1339,10 @@ public final class NativeESCI2Session {
         for (key, args) in ESCI2WireCodec.parseSections(data) {
             switch key {
             case "#PRD":
-                if let s = args.first?.stringValue, !s.isEmpty { productName = s }
+                if let s = args.first?.stringValue, !s.isEmpty {
+                    productName = s
+                    parsedWireProductName = s
+                }
             case "#PRV":
                 if let s = args.first?.stringValue, !s.isEmpty { firmwareVersion = s }
             case "#S/N":
@@ -989,6 +1357,10 @@ public final class NativeESCI2Session {
                 if args.count >= 2, let w = args[0].intValue, let h = args[1].intValue, w >= 64, h >= 64 {
                     maxImagePixels = (w, h)
                 }
+            case "#SRD":
+                supportsPushScanReady = true
+            case "#PB ":
+                supportsPushButton = true
             case "#ADF":
                 var i = 0
                 while i < args.count {
@@ -1200,6 +1572,10 @@ public final class NativeESCI2Session {
                 if args.first?.fourCCValue == "VALD", args.count >= 2 {
                     sensorGlassStatus = (args[1].fourCCValue == "DIRT") ? 1 : 0
                 }
+            case "#PB ":
+                if let btn = args.first?.intValue, btn > 0 {
+                    pendingPushButtonID = btn
+                }
             default:
                 break
             }
@@ -1385,51 +1761,57 @@ public final class NativeESCI2Session {
         var entries: [Data] = []
         var hwCropApplied = false
 
-        // 1. #ADF + sub-options
-        var adfEntry = ESCI2WireCodec.encodeFourCC("#ADF")
-        if effectiveDuplex && (adfCaps.isEmpty || adfCaps.contains("DPLX")) {
-            adfEntry.append(ESCI2WireCodec.encodeFourCC("DPLX"))
-        }
-        if adfCaps.isEmpty || adfCaps.contains("PEDT") {
-            adfEntry.append(ESCI2WireCodec.encodeFourCC("PEDT"))
-        }
-        switch effectiveDoubleFeed {
-        case .off:
-            if adfCaps.contains("DFL0") { adfEntry.append(ESCI2WireCodec.encodeFourCC("DFL0")) }
-        case .standard, .rangedZone:
-            if adfCaps.isEmpty || adfCaps.contains("DFL1") { adfEntry.append(ESCI2WireCodec.encodeFourCC("DFL1")) }
-        case .highSensitivity:
-            if adfCaps.contains("DFL2") { adfEntry.append(ESCI2WireCodec.encodeFourCC("DFL2")) }
-            else if adfCaps.contains("DFL1") { adfEntry.append(ESCI2WireCodec.encodeFourCC("DFL1")) }
-        }
-        let dpiSupportsADFCrop = adfSensorDPIs.isEmpty ? (hwXDPI <= 600) : adfSensorDPIs.contains(hwXDPI)
-        if effectiveAutoCrop {
-            // Honor hardware auto-crop at any sensor-supported resolution (300 & 600 dpi on DS-785W)
-            let hwCropOK = dpiSupportsADFCrop && (adfCaps.isEmpty || adfCaps.contains("CRP ") || adfCaps.contains("CRPI"))
-            if hwCropOK && !isMacDirect {
-                if params.inscribedAutoCrop && adfCaps.contains("CRPI") {
-                    adfEntry.append(ESCI2WireCodec.encodeFourCC("CRPI"))
-                } else {
-                    adfEntry.append(ESCI2WireCodec.encodeFourCC("CRP "))
-                }
-                hwCropApplied = true
-            } else if hwCropOK && isMacDirect {
-                adfEntry.append(ESCI2WireCodec.encodeFourCC("CRP "))
-                hwCropApplied = true
-            } else {
-                if adfCaps.contains("OVTN") {
-                    adfEntry.append(ESCI2WireCodec.encodeFourCC("OVTN"))
-                } else if adfCaps.isEmpty || adfCaps.contains("OVSN") {
-                    adfEntry.append(ESCI2WireCodec.encodeFourCC("OVSN"))
-                }
+        // 1. Functional unit: `#FB ` (flatbed) or `#ADF` + sub-options
+        let requestedFlatbed = overrides[ESCI2Key.functionalUnitType] == ScannerFunctionalUnit.flatbed.rawValue
+        let effectiveDuplexForUnit = requestedFlatbed ? false : effectiveDuplex
+        if requestedFlatbed {
+            entries.append(ESCI2WireCodec.encodeFourCC("#FB "))
+        } else {
+            var adfEntry = ESCI2WireCodec.encodeFourCC("#ADF")
+            if effectiveDuplexForUnit && (adfCaps.isEmpty || adfCaps.contains("DPLX")) {
+                adfEntry.append(ESCI2WireCodec.encodeFourCC("DPLX"))
             }
-        } else if effectiveOverScan && adfCaps.contains("OVSN") {
-            adfEntry.append(ESCI2WireCodec.encodeFourCC("OVSN"))
+            if adfCaps.isEmpty || adfCaps.contains("PEDT") {
+                adfEntry.append(ESCI2WireCodec.encodeFourCC("PEDT"))
+            }
+            switch effectiveDoubleFeed {
+            case .off:
+                if adfCaps.contains("DFL0") { adfEntry.append(ESCI2WireCodec.encodeFourCC("DFL0")) }
+            case .standard, .rangedZone:
+                if adfCaps.isEmpty || adfCaps.contains("DFL1") { adfEntry.append(ESCI2WireCodec.encodeFourCC("DFL1")) }
+            case .highSensitivity:
+                if adfCaps.contains("DFL2") { adfEntry.append(ESCI2WireCodec.encodeFourCC("DFL2")) }
+                else if adfCaps.contains("DFL1") { adfEntry.append(ESCI2WireCodec.encodeFourCC("DFL1")) }
+            }
+            let dpiSupportsADFCrop = adfSensorDPIs.isEmpty ? (hwXDPI <= 600) : adfSensorDPIs.contains(hwXDPI)
+            if effectiveAutoCrop {
+                // Honor hardware auto-crop at any sensor-supported resolution (300 & 600 dpi on DS-785W)
+                let hwCropOK = dpiSupportsADFCrop && (adfCaps.isEmpty || adfCaps.contains("CRP ") || adfCaps.contains("CRPI"))
+                if hwCropOK && !isMacDirect {
+                    if params.inscribedAutoCrop && adfCaps.contains("CRPI") {
+                        adfEntry.append(ESCI2WireCodec.encodeFourCC("CRPI"))
+                    } else {
+                        adfEntry.append(ESCI2WireCodec.encodeFourCC("CRP "))
+                    }
+                    hwCropApplied = true
+                } else if hwCropOK && isMacDirect {
+                    adfEntry.append(ESCI2WireCodec.encodeFourCC("CRP "))
+                    hwCropApplied = true
+                } else {
+                    if adfCaps.contains("OVTN") {
+                        adfEntry.append(ESCI2WireCodec.encodeFourCC("OVTN"))
+                    } else if adfCaps.isEmpty || adfCaps.contains("OVSN") {
+                        adfEntry.append(ESCI2WireCodec.encodeFourCC("OVSN"))
+                    }
+                }
+            } else if effectiveOverScan && adfCaps.contains("OVSN") {
+                adfEntry.append(ESCI2WireCodec.encodeFourCC("OVSN"))
+            }
+            if effectiveSkew && dpiSupportsADFCrop && (adfCaps.isEmpty || adfCaps.contains("SKEW")) {
+                adfEntry.append(ESCI2WireCodec.encodeFourCC("SKEW"))
+            }
+            entries.append(adfEntry)
         }
-        if effectiveSkew && dpiSupportsADFCrop && (adfCaps.isEmpty || adfCaps.contains("SKEW")) {
-            adfEntry.append(ESCI2WireCodec.encodeFourCC("SKEW"))
-        }
-        entries.append(adfEntry)
 
         // 2-5. Resolution, Color, Format
         entries.append(ESCI2WireCodec.encodeFourCC("#RSM") + ESCI2WireCodec.encodeNumber(hwXDPI))
@@ -1438,9 +1820,16 @@ public final class NativeESCI2Session {
         entries.append(ESCI2WireCodec.encodeFourCC("#FMT") + ESCI2WireCodec.encodeFourCC(imgFmtFourCC))
 
         if desiredImgFmt == 1 && !isOneBit {
-            let baseQ: Int = isMacDirect
-                ? (targetDPI > hwXDPI ? max(98, min(100, params.jpegQuality)) : max(96, min(98, params.jpegQuality)))
-                : max(1, min(100, params.jpegQuality))
+            let isNet = transport?.isNetworkTransport == true
+            let linkMetrics = transport?.currentLinkMetrics ?? NetworkLinkMetrics()
+            let baseQ = AdaptiveTransferTuner.recommendedHardwareJPEGQuality(
+                requested: params.jpegQuality,
+                isMacDirect: isMacDirect,
+                targetDPI: targetDPI,
+                hwDPI: hwXDPI,
+                isNetwork: isNet,
+                metrics: linkMetrics
+            )
             let q = overrides[ESCI2Key.jpegQuality].map { max(1, min(100, $0)) } ?? baseQ
             entries.append(ESCI2WireCodec.encodeFourCC("#JPG") + ESCI2WireCodec.encodeDecimal(q))
         }
@@ -1508,8 +1897,8 @@ public final class NativeESCI2Session {
             entries.append(ESCI2WireCodec.encodeFourCC("#APL") + ESCI2WireCodec.encodeFourCC(aplVal != 0 ? "ESP " : "NONE"))
         }
 
-        var pageLimit = max(0, overrides[ESCI2Key.pagesToBeScanned] ?? params.maxPages)
-        if effectiveDuplex && pageLimit > 0 && (pageLimit & 1) == 1 {
+        var pageLimit = requestedFlatbed ? 1 : max(0, overrides[ESCI2Key.pagesToBeScanned] ?? params.maxPages)
+        if effectiveDuplexForUnit && pageLimit > 0 && (pageLimit & 1) == 1 {
             pageLimit += 1 // ESC/I-2 duplex #PAG counts surfaces
         }
         entries.append(ESCI2WireCodec.encodeFourCC("#PAG") + ESCI2WireCodec.encodeDecimal(pageLimit))
@@ -1536,7 +1925,16 @@ public final class NativeESCI2Session {
         acq.append(ESCI2WireCodec.encodeNumber(areaH))
         entries.append(acq)
 
-        entries.append(ESCI2WireCodec.encodeFourCC("#BSZ") + ESCI2WireCodec.encodeNumber(maxBufferSize))
+        let dynamicBSZ: Int = {
+            if let explicit = overrides["bufferSize"], explicit >= 4096 {
+                return min(explicit, 1_048_576)
+            }
+            let isNet = transport?.isNetworkTransport == true
+            let metrics = transport?.currentLinkMetrics ?? NetworkLinkMetrics()
+            return AdaptiveTransferTuner.recommendedBufferSize(isNetwork: isNet, metrics: metrics)
+        }()
+        maxBufferSize = dynamicBSZ
+        entries.append(ESCI2WireCodec.encodeFourCC("#BSZ") + ESCI2WireCodec.encodeNumber(dynamicBSZ))
 
         // Send PARA in <= 1024-byte chunks
         var chunk = Data()
@@ -1621,10 +2019,15 @@ public final class NativeESCI2Session {
         var frontSerial = 0
         var backSerial = 0
         var anyDoubleFeed = false
+        var consecutiveEmptyPolls = 0
+        var idleEmptySince: CFAbsoluteTime?
 
         var keepLooping = true
         while keepLooping {
             let (hdr, block) = try runCommand("IMG ")
+            if !block.isEmpty {
+                consecutiveEmptyPolls = 0
+            }
 
             if hdr.attention == "CAN " {
                 break
@@ -1712,16 +2115,53 @@ public final class NativeESCI2Session {
                 throw DS785WBridgeError.scannerOpenFailed(code: ESCI2WireCodec.mapWireErrorCode(errC))
             }
 
-            keepLooping = (!active.isEmpty || hdr.leftCount == nil || hdr.leftCount != 0) && !hdr.suspended
+            // In ESC/I-2 ADF scanning (`#PAG d000`), `#lft d000` only means 0 completed pages are currently
+            // buffered in scanner SDRAM (normal between sheets over Wi-Fi while the next sheet feeds),
+            // NOT that the ADF hopper is empty. Keep polling until `#err ADF PE  `, `#atn CAN `, `#sus`,
+            // or an explicit `pageLimit > 0` is satisfied.
+            let hadActivity = !block.isEmpty || hdr.pageStart != nil || hdr.pageEnd != nil
+            if hadActivity {
+                idleEmptySince = nil
+            }
+
+            if hdr.suspended {
+                keepLooping = false
+            } else if pageLimit > 0 && pageStartCount >= pageLimit && active.isEmpty && (hdr.leftCount == nil || hdr.leftCount == 0) {
+                keepLooping = false
+            } else if !hadActivity && active.isEmpty && (hdr.leftCount == nil || hdr.leftCount == 0) {
+                let now = CFAbsoluteTimeGetCurrent()
+                if let start = idleEmptySince {
+                    if now - start >= 35.0 {
+                        if emittedCount == 0 {
+                            throw DS785WBridgeError.scannerOpenFailed(code: 202)
+                        }
+                        keepLooping = false
+                    }
+                } else {
+                    idleEmptySince = now
+                }
+            } else {
+                keepLooping = true
+            }
 
             if keepLooping && block.isEmpty && hdr.pageEnd == nil {
-                let pollSleep: TimeInterval = (transport?.isNetworkTransport == true) ? 0.008 : 0.0015
+                consecutiveEmptyPolls += 1
+                let pollSleep = AdaptiveTransferTuner.recommendedPollDelay(
+                    isNetwork: transport?.isNetworkTransport == true,
+                    metrics: transport?.currentLinkMetrics ?? NetworkLinkMetrics(),
+                    consecutiveEmptyPolls: consecutiveEmptyPolls
+                )
                 Thread.sleep(forTimeInterval: pollSleep)
             }
         }
 
         if anyDoubleFeed && emittedCount == 0 {
             throw DS785WBridgeError.scannerOpenFailed(code: 304)
+        }
+        // Drain any trailing `#ERR ADF  PE  ` status queued at end-of-batch so the scanner's
+        // panel state machine returns cleanly to Idle for subsequent Push Scans.
+        if let (postHdr, postData) = try? runCommand("STAT", maxBusyRetries: 10) {
+            parseStat(postData, header: postHdr)
         }
         onTransferCompleted?()
         return completedPages
@@ -1816,6 +2256,91 @@ public final class NativeESCI2Session {
             if segLen < 2 { return }
             i += segLen
         }
+    }
+
+    // MARK: - USB Panel Push-Scan Ready (`SRDY`) & Interrupt / `#PB ` Event Polling
+
+    public func setPanelToPushScanReady(_ ready: Bool) throws {
+        guard supportsPushScanReady else { return }
+        try enterMode(1)
+        guard panelPushScanReady != ready else { return }
+        let param = ESCI2WireCodec.encodeFourCC(ready ? "#ON " : "#OFF")
+        let (hdr, _) = try runCommand("SRDY", param: param, maxBusyRetries: 20)
+        if let errC = hdr.errorCode {
+            throw DS785WBridgeError.scannerOpenFailed(code: ESCI2WireCodec.mapWireErrorCode(errC))
+        }
+        panelPushScanReady = ready
+    }
+
+    public func pollPushScanEvent(
+        interruptTimeoutMs: UInt32 = 120,
+        includeStatCheck: Bool = false
+    ) -> USBPushScanEvent {
+        guard isOpen, let xport = transport else { return .disconnected }
+        if currentMode != 1 {
+            guard (try? enterMode(1)) != nil else { return .disconnected }
+        }
+        if supportsPushScanReady && !panelPushScanReady {
+            _ = try? setPanelToPushScanReady(true)
+        }
+
+        if let pending = pendingPushButtonID, pending > 0 {
+            pendingPushButtonID = nil
+            return .scanRequested(buttonID: pending)
+        }
+
+        do {
+            if let intr = try xport.readInterrupt(maxLength: 8, timeoutMs: interruptTimeoutMs),
+               let eventType = intr.first {
+                let eventID = intr.count > 1 ? Int(intr[1]) : 0
+                switch eventType {
+                case 0x01: // EP_INTERRPT_IDX_EVENT_ID (Pull / Button Scan Request)
+                    return .scanRequested(buttonID: eventID > 0 ? eventID : 1)
+                case 0x04: // EP_INTERRPT_IDX_REQUEST_PUSHSCAN (Touchscreen Push Scan Request)
+                    if eventID > 0 {
+                        return .scanRequested(buttonID: eventID)
+                    }
+                    if let (hdr, body) = try? runCommand("STAT", maxBusyRetries: 5) {
+                        parseStat(body, header: hdr)
+                        if let btn = pendingPushButtonID, btn > 0 {
+                            pendingPushButtonID = nil
+                            return .scanRequested(buttonID: btn)
+                        }
+                    }
+                    return .scanRequested(buttonID: 1)
+                case 0x02: // EP_INTERRPT_IDX_REQUEST_STOP
+                    return .stopRequested
+                case 0x03: // EP_INTERRPT_IDX_REQUEST_DISCONNECT
+                    return .disconnected
+                case 0x83: // EP_INTERRPT_IDX_NOTIFY_STATUS_CHANGE (Paper loaded/removed or panel state)
+                    if let (hdr, body) = try? runCommand("STAT", maxBusyRetries: 5) {
+                        parseStat(body, header: hdr)
+                        if let btn = pendingPushButtonID, btn > 0 {
+                            pendingPushButtonID = nil
+                            return .scanRequested(buttonID: btn)
+                        }
+                    }
+                    return .statusChanged
+                default:
+                    break
+                }
+            }
+        } catch {
+            return .disconnected
+        }
+
+        if includeStatCheck {
+            guard let (hdr, body) = try? runCommand("STAT", maxBusyRetries: 5) else {
+                return .disconnected
+            }
+            parseStat(body, header: hdr)
+            if let btn = pendingPushButtonID, btn > 0 {
+                pendingPushButtonID = nil
+                return .scanRequested(buttonID: btn)
+            }
+        }
+
+        return .none
     }
 
     // MARK: - Health, Maintenance, Cleaning & Calibration

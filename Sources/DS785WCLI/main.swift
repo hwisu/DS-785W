@@ -55,10 +55,13 @@ func printUsage() {
       caps [--hidden] [--live] [--usb]               하드웨어 레지스터 목록 또는 실기기 기능 덤프
       get <key> / set <key> <int> [--maintenance]    특정 ESC/I-2 레지스터 읽기/쓰기
       watch [--ip <IP>] [--auto-scan]                용지 감지 및 본체 버튼 감시
+      agent <status|install|uninstall>               로그인 시 백그라운드 자동 실행(LaunchAgent) 관리
       --version, -v / --help, -h                     버전 / 도움말 출력
 
     스캔 · 보정 옵션:
-      -o, --out <폴더 또는 .pdf 파일>                저장 폴더 또는 정확한 출력 PDF 파일 경로 지정
+      -o, --out <폴더 또는 .pdf/.tiff 파일>           저장 폴더 또는 정확한 출력 파일 경로 지정
+      -f, --format <pdf|png|jpg|tiff>                출력 형식 (기본 pdf: 검색 가능 PDF)
+      --unit <adf|flatbed>                           급지 장치 선택 (기본 adf · 평판 복합기는 flatbed)
       -m, --mode <fast|hq>                           스캔 모드 선택 (fast=300dpi 고속, hq=600dpi 고급)
       -d, --dpi <50..600>                            해상도 지정 (광학 네이티브 50~600 dpi)
       -c, --color <auto|color|gray|bw>               색상 (자동 분리 / 컬러 / 회색조 / 1비트 흑백)
@@ -109,6 +112,8 @@ func runDoctor(json: Bool) throws {
             "esci2TotalKeyCount": allKeys.count,
             "esci2PriorKeys": priorKeys,
             "opticalResolutions": report.opticalResolutions,
+            "registeredModelProfiles": ScannerModelRegistry.shared.allProfiles.map(\.displayName),
+            "launchAgentInstalled": LaunchAgentManager.isInstalled(),
             "officialJpegQualityByDPI": report.officialJpegQualityByDPI,
             "visionKoreanOCRSupported": ocrLangs.contains("ko-KR")
         ]
@@ -118,7 +123,9 @@ func runDoctor(json: Bool) throws {
 
     print("=== Epson DS-785W (\(report.internalModelID)) 로컬 Mac 환경 진단 (ds785w \(DS785WCLIVersion.current)) ===")
     print("• 기기 식별자      : \(report.modelName) (VID \(report.vendorIDHex) / PID \(report.productIDHex))")
-    print("• 내장 단독 드라이버: 활성 (네이티브 ESC/I-2 + IOKit USB + TCP 1865 + eSCL, Epson 프로그램 불필요)")
+    print("• 내장 단독 드라이버: 활성 (ScannerDriverKit: USB IOKit · ESC/I-2 · 스트리밍 eSCL, Epson 프로그램 불필요)")
+    print("• 등록 모델 프로필 : \(ScannerModelRegistry.shared.allProfiles.count)종 (DS-785W, DS-570W/770/870/1630, ES-580W, 범용 AirScan)")
+    print("• 백그라운드 에이전트: \(LaunchAgentManager.isInstalled() ? "설치됨 (\(LaunchAgentManager.plistURL().path))" : "미설치 (ds785w agent install)")")
     if !loadedFW.isEmpty {
         print("• 외부 프레임워크  : 감지됨 (\(loadedFW.joined(separator: ", ")))")
     }
@@ -381,18 +388,44 @@ struct DS785WCLIMain {
                     }
                 }
 
+            case "agent":
+                let action = opts.positional.first?.lowercased() ?? "status"
+                switch action {
+                case "install":
+                    let execPath = CommandLine.arguments.first ?? "/opt/homebrew/bin/ds785w"
+                    let url = try LaunchAgentManager.install(executablePath: execPath, arguments: ["watch", "--auto-scan"])
+                    print("백그라운드 에이전트 설치 완료: \(url.path)")
+                case "uninstall", "remove":
+                    try LaunchAgentManager.uninstall()
+                    print("백그라운드 에이전트 제거 완료")
+                default:
+                    let installed = LaunchAgentManager.isInstalled()
+                    if jsonOut {
+                        try printJSON([
+                            "installed": installed,
+                            "label": LaunchAgentManager.label,
+                            "plistPath": LaunchAgentManager.plistURL().path
+                        ])
+                    } else {
+                        print("백그라운드 에이전트(\(LaunchAgentManager.label)): \(installed ? "설치됨" : "미설치")")
+                        print("경로: \(LaunchAgentManager.plistURL().path)")
+                    }
+                }
+
             case "watch":
                 let autoScan = opts.flags.contains("auto-scan")
-                print("DS-785W 백그라운드 감시 시작 (무점유 eSCL 용지 감지 + Push Scan 버튼 1~30 리스너)...")
+                let clientName = NativePushScanListener.defaultClientName()
+                print("DS-785W 백그라운드 감시 시작 (USB SRDY/인터럽트 + Wi-Fi Push Scan '\(clientName)' 포트 2968 + 용지 감지)...")
                 print("자동 스캔(AFM): \(autoScan ? "활성화됨" : "알림만 표시 (--auto-scan으로 자동 실행 가능)")")
                 controller.onLogMessage = { msg in print("[\(ISO8601DateFormatter().string(from: Date()))] \(msg)") }
                 controller.onPaperDetectedStateChange = { loaded in
                     print("급지대(ADF) 상태 변경: \(loaded ? "용지 감지됨" : "용지 비어 있음")")
                 }
-                controller.startPaperLoadedWatcher(
+                controller.syncBackgroundServices(
                     hostOverride: opts.values["ip"],
-                    intervalSeconds: 2.5,
-                    autoTriggerScan: autoScan
+                    paperIntervalSeconds: 2.5,
+                    autoTriggerPaperScan: autoScan,
+                    enablePushScan: true
                 )
                 while true {
                     try await Task.sleep(nanoseconds: 3_600_000_000_000)

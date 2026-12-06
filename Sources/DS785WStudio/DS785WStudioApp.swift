@@ -5,6 +5,7 @@ import DS785WCore
 @main
 struct DS785WStudioApp: App {
     @StateObject private var vm = StudioViewModel()
+    @AppStorage(StudioViewModel.menuBarAppStorageKey) private var showMenuBarExtra: Bool = true
 
     init() {
         let args = CommandLine.arguments
@@ -64,9 +65,26 @@ struct DS785WStudioApp: App {
                     to: outDir.appendingPathComponent("main_scanning.png")
                 )
                 Self.renderSnapshot(
-                    DeviceUtilitySheet(vm: testVM),
-                    size: NSSize(width: 740, height: 620),
+                    DeviceUtilitySheet(vm: testVM, initialTab: 0),
+                    size: NSSize(width: 740, height: 640),
                     to: outDir.appendingPathComponent("device_sheet.png")
+                )
+                testVM.topFront = 8
+                testVM.topBack = -5
+                testVM.driveFront = 12
+                testVM.glassSensitivity = 1
+                Self.renderSnapshot(
+                    DeviceUtilitySheet(vm: testVM, initialTab: 2),
+                    size: NSSize(width: 740, height: 740),
+                    to: outDir.appendingPathComponent("device_sheet_mech.png")
+                )
+                testVM.allESCI2Keys = NativeESCI2Session.supportedRegisterKeys
+                testVM.customRegisterKey = ESCI2Key.gammaMode
+                testVM.customRegisterValueInput = "4"
+                Self.renderSnapshot(
+                    DeviceUtilitySheet(vm: testVM, initialTab: 3),
+                    size: NSSize(width: 740, height: 760),
+                    to: outDir.appendingPathComponent("device_sheet_register.png")
                 )
             }
             Foundation.exit(0)
@@ -94,7 +112,7 @@ struct DS785WStudioApp: App {
         .defaultSize(width: 1220, height: 960)
         .windowResizability(.contentMinSize)
 
-        MenuBarExtra {
+        MenuBarExtra(isInserted: $showMenuBarExtra) {
             MenuBarContent(vm: vm)
         } label: {
             Image(systemName: vm.isPaperLoaded ? "doc.viewfinder.fill" : "scanner")
@@ -111,6 +129,18 @@ struct MenuBarContent: View {
         Text(vm.isPaperLoaded ? "DS-785W · 용지 준비됨" : "DS-785W · \(vm.statusLine)")
         Text(vm.connectionSummary)
             .font(.caption)
+
+        Divider()
+
+        Button("스튜디오 창 열기") {
+            vm.openStudioMainWindow()
+        }
+
+        if let lastURL = vm.lastOutputURL {
+            Button("최근 스캔 열기 (\(lastURL.lastPathComponent))") {
+                vm.openFile(lastURL)
+            }
+        }
 
         Divider()
 
@@ -140,6 +170,11 @@ struct MenuBarContent: View {
                 vm.config.autoScanWhenPaperLoaded = val
                 vm.saveConfig()
             }
+        ))
+
+        Toggle("창을 닫아도 메뉴막대 대기 (Dock 숨김)", isOn: Binding(
+            get: { vm.config.hideDockIconWhenClosed },
+            set: { vm.setHideDockIconWhenClosed($0) }
         ))
 
         Divider()
@@ -295,7 +330,10 @@ private struct WindowDefaultSizer: NSViewRepresentable {
 
     private func applyDefaultSizeIfNeeded(for window: NSWindow?) {
         guard let window else { return }
-        window.minSize = NSSize(width: 400, height: 500)
+        let minSz = NSSize(width: 400, height: 500)
+        if window.minSize != minSz {
+            window.minSize = minSz
+        }
 
         let defaults = UserDefaults.standard
         guard defaults.integer(forKey: Self.layoutVersionKey) < Self.currentLayoutVersion else { return }
@@ -317,22 +355,22 @@ private struct WindowDefaultSizer: NSViewRepresentable {
 
 // MARK: - Reusable Deterministic Inspector Building Blocks (Reactive Scale, Zero Overlap)
 
-struct InspectorCard<Content: View>: View {
+struct InspectorCard<Trailing: View, Content: View>: View {
     @Environment(\.uiScale) private var ui
     let title: String
-    let trailing: AnyView?
-    @ViewBuilder let content: () -> Content
+    let trailing: Trailing
+    let content: Content
 
-    init(title: String, @ViewBuilder content: @escaping () -> Content) {
+    init(title: String, @ViewBuilder content: () -> Content) where Trailing == EmptyView {
         self.title = title
-        self.trailing = nil
-        self.content = content
+        self.trailing = EmptyView()
+        self.content = content()
     }
 
-    init<Trailing: View>(title: String, @ViewBuilder trailing: () -> Trailing, @ViewBuilder content: @escaping () -> Content) {
+    init(title: String, @ViewBuilder trailing: () -> Trailing, @ViewBuilder content: () -> Content) {
         self.title = title
-        self.trailing = AnyView(trailing())
-        self.content = content
+        self.trailing = trailing()
+        self.content = content()
     }
 
     var body: some View {
@@ -343,13 +381,13 @@ struct InspectorCard<Content: View>: View {
                     .foregroundStyle(.secondary)
                     .padding(.leading, 2)
                 Spacer(minLength: 4)
-                if let trailing {
+                if Trailing.self != EmptyView.self {
                     trailing
                 }
             }
 
             VStack(alignment: .leading, spacing: ui.cardSpacing) {
-                content()
+                content
             }
             .padding(ui.cardPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -570,17 +608,20 @@ struct ScanInspectorPane: View {
             }
 
             InspectorRow(label: "색상") {
-                Picker("", selection: Binding(
-                    get: { vm.workingPreset.scanParameters.colorMode },
-                    set: { vm.setColorMode($0) }
-                )) {
-                    Text("자동").tag(ScanColorMode.autoColor)
-                    Text("컬러").tag(ScanColorMode.color24)
-                    Text("회색조").tag(ScanColorMode.grayscale8)
-                    Text("흑백").tag(ScanColorMode.mono1)
+                HStack(spacing: 6) {
+                    Picker("", selection: Binding(
+                        get: { vm.workingPreset.scanParameters.colorMode },
+                        set: { vm.setColorMode($0) }
+                    )) {
+                        Text("자동").tag(ScanColorMode.autoColor)
+                        Text("컬러").tag(ScanColorMode.color24)
+                        Text("회색조").tag(ScanColorMode.grayscale8)
+                        Text("흑백").tag(ScanColorMode.mono1)
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(ui.primaryControlSize)
+                    CompareButton(vm: vm, kind: .colorMode)
                 }
-                .pickerStyle(.segmented)
-                .controlSize(ui.primaryControlSize)
             }
 
             if vm.workingPreset.scanParameters.colorMode == .autoColor {
@@ -614,16 +655,22 @@ struct ScanInspectorPane: View {
                 )
             )
 
-            InspectorToggleRow(
-                label: "두꺼운 봉투·영수증 (이중급지 감지 끔)",
-                isOn: Binding(
-                    get: { vm.workingPreset.scanParameters.doubleFeedPolicy == .off },
-                    set: {
-                        vm.workingPreset.scanParameters.doubleFeedPolicy = $0 ? .off : .standard
-                        vm.persistWorkingPresetSilently()
-                    }
+            VStack(alignment: .leading, spacing: 3) {
+                InspectorToggleRow(
+                    label: "두꺼운 봉투·영수증 (이중급지 감지 끔)",
+                    isOn: Binding(
+                        get: { vm.workingPreset.scanParameters.doubleFeedPolicy == .off },
+                        set: {
+                            vm.workingPreset.scanParameters.doubleFeedPolicy = $0 ? .off : .standard
+                            vm.persistWorkingPresetSilently()
+                        }
+                    )
                 )
-            )
+                Text("두 장 겹침 감지 센서를 끕니다. 봉투·라벨지·접착 영수증이 자꾸 멈출 때만 켜세요.")
+                    .font(.system(size: ui.badgeSize))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -634,11 +681,18 @@ struct ScanInspectorPane: View {
             ("데스크톱", "~/Desktop"),
             ("다운로드", "~/Downloads")
         ]
-        return InspectorCard(title: "PDF 저장") {
+        return InspectorCard(title: "파일 저장") {
             InspectorRow(label: "파일 형식") {
-                Text("검색 가능 PDF (.pdf)")
-                    .font(.system(size: ui.labelSize))
-                    .foregroundStyle(.secondary)
+                Picker("", selection: Binding(
+                    get: { vm.workingPreset.outputRule.format },
+                    set: { vm.setOutputFormat($0) }
+                )) {
+                    ForEach(OutputFileFormat.allCases, id: \.self) { fmt in
+                        Text(fmt.shortDisplayName).tag(fmt)
+                    }
+                }
+                .pickerStyle(.menu)
+                .controlSize(ui.primaryControlSize)
             }
 
             VStack(alignment: .leading, spacing: 7) {
@@ -936,12 +990,15 @@ struct RecentScansCard: View {
 public struct DeviceUtilitySheet: View {
     @ObservedObject public var vm: StudioViewModel
     @Environment(\.dismiss) private var dismiss
-    @State private var selectedTab: Int = 0
+    @AppStorage(StudioViewModel.menuBarAppStorageKey) private var showMenuBarExtra: Bool = true
+    @State private var selectedTab: Int
+    @State private var selectedRegisterCategory: ESCI2RegisterInfo.Category = .all
 
     private let sheetTabs = ["연결·자동화", "소모품·유지보수", "기구·전원", "레지스터"]
 
-    public init(vm: StudioViewModel) {
+    public init(vm: StudioViewModel, initialTab: Int = 0) {
         self.vm = vm
+        _selectedTab = State(initialValue: initialTab)
     }
 
     public var body: some View {
@@ -1012,6 +1069,10 @@ public struct DeviceUtilitySheet: View {
                                     }
                                     .pickerStyle(.segmented)
                                 }
+                                Text("자동: USB가 꽂혀 있으면 가장 빠른 USB를 우선 사용하고, 분리되면 같은 공유기의 Wi-Fi로 자동 연결합니다.")
+                                    .font(.system(size: sheetScale.badgeSize))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
 
                                 if !vm.discoveredTargets.isEmpty {
                                     Divider()
@@ -1071,11 +1132,23 @@ public struct DeviceUtilitySheet: View {
                                 }
                             }
 
-                            InspectorCard(title: "자동 실행") {
-                                InspectorToggleRow(label: "급지대에 용지를 놓으면 자동 스캔", isOn: $vm.config.autoScanWhenPaperLoaded)
+                            InspectorCard(title: "자동 실행 및 본체 스캔 버튼 (Push Scan)") {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    InspectorToggleRow(label: "급지대에 용지를 놓으면 자동 스캔", isOn: $vm.config.autoScanWhenPaperLoaded)
+                                        .onChange(of: vm.config.autoScanWhenPaperLoaded) { _ in
+                                            vm.saveConfig()
+                                        }
+                                    Text("종이를 급지대에 올리기만 하면 Mac에서 버튼을 누르지 않아도 바로 스캔을 시작합니다.")
+                                        .font(.system(size: sheetScale.badgeSize))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
 
-                                InspectorRow(label: "자동 프로필") {
-                                    Picker("", selection: $vm.config.defaultPresetID) {
+                                InspectorRow(label: "자동·Push 프로필") {
+                                    Picker("", selection: Binding(
+                                        get: { vm.selectedPresetID },
+                                        set: { vm.selectProfile(id: $0) }
+                                    )) {
                                         ForEach(vm.config.presets) { p in
                                             Text(p.name).tag(p.id)
                                         }
@@ -1083,41 +1156,125 @@ public struct DeviceUtilitySheet: View {
                                     .pickerStyle(.menu)
                                 }
 
-                                if FileManager.default.fileExists(atPath: DS785WConstants.scannerMonitorAppPath) {
-                                    Divider()
-                                    InspectorToggleRow(label: "본체 Push Scan 버튼 수신", isOn: $vm.config.listenPushScanButtons)
+                                Divider()
 
-                                    InspectorRow(label: "현재 버튼") {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    InspectorToggleRow(label: "본체 터치스크린 Push Scan 수신", isOn: $vm.config.listenPushScanButtons)
+                                        .onChange(of: vm.config.listenPushScanButtons) { _ in
+                                            vm.saveConfig()
+                                        }
+                                    Text("USB 연결과 같은 Wi-Fi('\(vm.pushScanDestinationName)')에서 스캐너 본체 스캔 버튼을 동시에 받습니다. 기본적으로 직전·현재 설정으로 스캔합니다.")
+                                        .font(.system(size: sheetScale.badgeSize))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    InspectorRow(label: "본체 버튼 고정 할당") {
                                         Picker("", selection: Binding(
                                             get: { vm.workingPreset.assignedButtonID ?? 0 },
-                                            set: { vm.workingPreset.assignedButtonID = ($0 == 0) ? nil : $0 }
+                                            set: {
+                                                vm.workingPreset.assignedButtonID = ($0 == 0) ? nil : $0
+                                                vm.persistWorkingPresetSilently()
+                                            }
                                         )) {
-                                            Text("할당 없음").tag(0)
+                                            Text("직전·현재 설정 그대로 사용 (권장)").tag(0)
                                             ForEach(1...30, id: \.self) { n in
                                                 Text("버튼 \(n)").tag(n)
                                             }
                                         }
                                         .pickerStyle(.menu)
                                     }
+                                    Text("특정 본체 버튼 번호에 이 프로필을 고정 연결하고 싶을 때만 선택하세요.")
+                                        .font(.system(size: sheetScale.badgeSize))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            InspectorCard(title: "메뉴막대 · 백그라운드 상주 (창 없이 스캔)") {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    InspectorToggleRow(
+                                        label: "상단 메뉴막대 아이콘 표시",
+                                        isOn: $showMenuBarExtra
+                                    )
+                                    .onChange(of: showMenuBarExtra) { enabled in
+                                        vm.setMenuBarExtraEnabled(enabled)
+                                    }
+                                    Text("화면 상단 메뉴막대에서 바로 스캔하거나 용지 상태를 확인할 수 있습니다.")
+                                        .font(.system(size: sheetScale.badgeSize))
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    InspectorToggleRow(
+                                        label: "창을 닫아도 메뉴막대에서 계속 대기 (Dock 숨김)",
+                                        isOn: Binding(
+                                            get: { vm.config.hideDockIconWhenClosed },
+                                            set: { vm.setHideDockIconWhenClosed($0) }
+                                        )
+                                    )
+                                    Text("창을 닫으면 Dock에서 사라지고 백그라운드에서 Push Scan과 자동 스캔만 조용히 대기합니다.")
+                                        .font(.system(size: sheetScale.badgeSize))
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Divider()
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    InspectorToggleRow(
+                                        label: "로그인 시 백그라운드 자동 시작 (LaunchAgent)",
+                                        isOn: Binding(
+                                            get: { vm.isLaunchAgentInstalled },
+                                            set: { vm.setLaunchAgentEnabled($0) }
+                                        )
+                                    )
+                                    Text("Mac을 켤 때 앱 창을 열지 않아도 본체 스캔 버튼과 용지 감지를 자동으로 대기합니다.")
+                                        .font(.system(size: sheetScale.badgeSize))
+                                        .foregroundStyle(.secondary)
                                 }
                             }
 
                         case 1:
-                            InspectorCard(title: "소모품 및 누적 카운터") {
+                            InspectorCard(title: "소모품 수명 및 누적 카운터") {
                                 if let s = vm.healthSnapshot {
                                     InfoKeyValueRow(key: "펌웨어 / 일련번호", value: "\(s.firmwareVersion) / \(s.serialNumber)")
                                     InfoKeyValueRow(key: "총 스캔 매수", value: "\(s.totalScans)매 (양면 \(s.duplexScans) · 단면 \(s.simplexScans))")
+                                    HStack {
+                                        Text("센서 유리 상태")
+                                            .font(.system(size: sheetScale.labelSize))
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Label(
+                                            s.sensorGlassStatus == 0 ? "깨끗함 (정상)" : "오염 경고 · 유리 청소 필요",
+                                            systemImage: s.sensorGlassStatus == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                                        )
+                                        .font(.system(size: sheetScale.secondarySize, weight: .semibold))
+                                        .foregroundStyle(s.sensorGlassStatus == 0 ? Color.green : Color.orange)
+                                    }
+                                    Divider()
                                     if s.pickupRollerCount == 0 && s.retardRollerCount == 0 {
-                                        InfoKeyValueRow(key: "롤러 어셈블리 키트", value: "\(s.rollerKitCount) / \(s.rollerKitLifeLimit) (\(String(format: "%.1f%%", s.rollerUsageRatio * 100)))")
+                                        let ratio = min(1.0, max(0.0, s.rollerUsageRatio))
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            InfoKeyValueRow(
+                                                key: "롤러 어셈블리 키트",
+                                                value: "\(s.rollerKitCount) / \(s.rollerKitLifeLimit)매 (\(String(format: "%.1f%%", ratio * 100)))"
+                                            )
+                                            ProgressView(value: ratio)
+                                                .tint(ratio > 0.85 ? .orange : .accentColor)
+                                            Text("남은 권장 수명: 약 \(max(0, s.rollerKitLifeLimit - s.rollerKitCount))매")
+                                                .font(.system(size: sheetScale.badgeSize))
+                                                .foregroundStyle(.secondary)
+                                        }
                                     } else {
-                                        InfoKeyValueRow(key: "픽업 롤러", value: "\(s.pickupRollerCount) / \(s.pickupRollerLifeLimit)")
-                                        InfoKeyValueRow(key: "분리 롤러", value: "\(s.retardRollerCount) / \(s.retardRollerLifeLimit)")
+                                        InfoKeyValueRow(key: "픽업 롤러", value: "\(s.pickupRollerCount) / \(s.pickupRollerLifeLimit)매")
+                                        InfoKeyValueRow(key: "분리 롤러", value: "\(s.retardRollerCount) / \(s.retardRollerLifeLimit)매")
                                     }
                                     InfoKeyValueRow(key: "용지 걸림 / 이중급지", value: "\(s.paperJamCount)회 / \(s.ultraSonicDoubleFeedCount)회")
                                 } else {
-                                    Text("연결된 스캐너에서 아직 상태를 읽지 않았습니다.")
+                                    Text("연결된 스캐너에서 아직 상태를 읽지 않았습니다. 아래 '상태 다시 읽기'를 눌러 소모품 수명을 확인하세요.")
                                         .font(.system(size: sheetScale.labelSize))
                                         .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                                 HStack {
                                     Spacer()
@@ -1128,39 +1285,105 @@ public struct DeviceUtilitySheet: View {
                             }
 
                             InspectorCard(title: "기기 유지보수") {
-                                HStack(spacing: 10) {
+                                HStack(alignment: .center, spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("롤러 클리닝")
+                                            .font(.system(size: sheetScale.labelSize, weight: .semibold))
+                                        Text("종이가 헛돌거나 겹쳐 들어갈 때 실행하세요. 전용 클리닝 시트를 급지대에 올린 뒤 실행하면 롤러 먼지를 닦아냅니다.")
+                                            .font(.system(size: sheetScale.badgeSize))
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer(minLength: 8)
                                     Button("롤러 클리닝 실행") {
                                         vm.triggerMaintenance(clean: true, calibrate: false)
                                     }
-                                    Button("CIS 센서 캘리브레이션 실행") {
+                                }
+                                Divider()
+                                HStack(alignment: .center, spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("센서 기준점 보정 (캘리브레이션)")
+                                            .font(.system(size: sheetScale.labelSize, weight: .semibold))
+                                        Text("스캔 색감이 틀어지거나 밝기가 고르지 않을 때 실행하세요. 전용 보정 시트를 넣고 센서 기준값을 다시 맞춥니다.")
+                                            .font(.system(size: sheetScale.badgeSize))
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Button("센서 보정 실행") {
                                         vm.triggerMaintenance(clean: false, calibrate: true)
                                     }
-                                    Spacer()
                                 }
                             }
 
                         case 2:
-                            InspectorCard(title: "급지 시작 위치·배율 영점 보정") {
-                                StepperRow(label: "전면 상단 오프셋", value: $vm.topFront, range: -30...30)
-                                StepperRow(label: "후면 상단 오프셋", value: $vm.topBack, range: -30...30)
-                                StepperRow(label: "모터 이송 배율", value: $vm.driveFront, range: -40...40)
+                            InspectorCard(title: "급지 시작 위치·세로 길이 미세 보정") {
+                                Button("0으로 초기화") {
+                                    vm.topFront = 0
+                                    vm.topBack = 0
+                                    vm.driveFront = 0
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: sheetScale.badgeSize, weight: .medium))
+                                .disabled(vm.topFront == 0 && vm.topBack == 0 && vm.driveFront == 0)
+                            } content: {
+                                Text("문서 맨 위가 잘리거나 세로 비율이 미세하게 늘어나 보일 때만 조정하세요. 평소에는 모두 0(공장 기준)이 정상입니다.")
+                                    .font(.system(size: sheetScale.badgeSize))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                MechanicalOffsetVisualPreview(
+                                    topFront: vm.topFront,
+                                    topBack: vm.topBack,
+                                    driveFront: vm.driveFront
+                                )
+
+                                StepperRow(
+                                    label: "전면 상단 시작 위치",
+                                    value: $vm.topFront,
+                                    range: -30...30,
+                                    valueFormatter: { Self.formatOffsetMM($0) }
+                                )
+                                StepperRow(
+                                    label: "후면 상단 시작 위치",
+                                    value: $vm.topBack,
+                                    range: -30...30,
+                                    valueFormatter: { Self.formatOffsetMM($0) }
+                                )
+                                StepperRow(
+                                    label: "세로 길이 배율 (모터 보정)",
+                                    value: $vm.driveFront,
+                                    range: -40...40,
+                                    valueFormatter: { Self.formatDriveScale($0) }
+                                )
                             }
 
-                            InspectorCard(title: "전원 및 오염 센서") {
-                                StepperRow(label: "절전 대기 시간 (분)", value: $vm.sleepMinutes, range: 1...120)
-                                InspectorRow(label: "자동 전원 꺼짐") {
-                                    Picker("", selection: $vm.powerOffMinutes) {
-                                        Text("끄지 않음").tag(0)
-                                        Text("30분").tag(30)
-                                        Text("1시간 (60분)").tag(60)
-                                        Text("2시간 (120분)").tag(120)
-                                        Text("4시간 (240분)").tag(240)
-                                        Text("8시간 (480분)").tag(480)
-                                        Text("12시간 (720분)").tag(720)
+                            InspectorCard(title: "전원 및 유리 오염 감지") {
+                                StepperRow(
+                                    label: "절전 모드 진입 시간",
+                                    value: $vm.sleepMinutes,
+                                    range: 1...120,
+                                    valueFormatter: { "\($0)분" }
+                                )
+                                VStack(alignment: .leading, spacing: 3) {
+                                    InspectorRow(label: "자동 전원 꺼짐") {
+                                        Picker("", selection: $vm.powerOffMinutes) {
+                                            Text("끄지 않음").tag(0)
+                                            Text("30분").tag(30)
+                                            Text("1시간 (60분)").tag(60)
+                                            Text("2시간 (120분)").tag(120)
+                                            Text("4시간 (240분)").tag(240)
+                                            Text("8시간 (480분)").tag(480)
+                                            Text("12시간 (720분)").tag(720)
+                                        }
+                                        .pickerStyle(.menu)
                                     }
-                                    .pickerStyle(.menu)
+                                    Text("Wi-Fi로 언제든 원격 스캔하려면 '끄지 않음' 또는 4~8시간 이상을 권장합니다.")
+                                        .font(.system(size: sheetScale.badgeSize))
+                                        .foregroundStyle(.secondary)
                                 }
-                                InspectorRow(label: "유리 오염") {
+                                Divider()
+                                InspectorRow(label: "유리 오염 감지") {
                                     Picker("", selection: $vm.glassSensitivity) {
                                         Text("감지 끔").tag(0)
                                         Text("표준").tag(1)
@@ -1168,6 +1391,8 @@ public struct DeviceUtilitySheet: View {
                                     }
                                     .pickerStyle(.segmented)
                                 }
+                                GlassDirtVisualHint(sensitivity: vm.glassSensitivity)
+
                                 HStack {
                                     Spacer()
                                     Button("기기에 적용") {
@@ -1178,33 +1403,68 @@ public struct DeviceUtilitySheet: View {
                             }
 
                         default:
-                            InspectorCard(title: "DS-785W ESC/I-2 레지스터 직접 읽기·쓰기") {
-                                InspectorRow(label: "레지스터") {
+                            let filteredKeys = ESCI2RegisterGuide.filteredKeys(vm.allESCI2Keys, category: selectedRegisterCategory)
+                            InspectorCard(title: "DS-785W 하드웨어 레지스터 (고급 설정)") {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(ESCI2RegisterInfo.Category.allCases) { cat in
+                                            let active = (selectedRegisterCategory == cat)
+                                            Button {
+                                                selectedRegisterCategory = cat
+                                                let next = ESCI2RegisterGuide.filteredKeys(vm.allESCI2Keys, category: cat)
+                                                if !next.contains(vm.customRegisterKey), let first = next.first {
+                                                    vm.customRegisterKey = first
+                                                }
+                                            } label: {
+                                                Text(cat.rawValue)
+                                                    .font(.system(size: sheetScale.badgeSize, weight: active ? .semibold : .regular))
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 5)
+                                                    .foregroundStyle(active ? Color.white : Color.primary)
+                                                    .background(
+                                                        Capsule().fill(active ? Color.accentColor : Color.secondary.opacity(0.14))
+                                                    )
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+
+                                InspectorRow(label: "항목 선택") {
                                     Picker("", selection: $vm.customRegisterKey) {
-                                        ForEach(vm.allESCI2Keys, id: \.self) { k in
+                                        ForEach(filteredKeys, id: \.self) { k in
                                             Text(ESCI2RegisterGuide.displayName(for: k)).tag(k)
                                         }
                                     }
                                     .pickerStyle(.menu)
                                 }
-                                RegisterGuidePanel(key: vm.customRegisterKey)
-                                InspectorRow(label: "정수 값") {
+
+                                RegisterGuidePanel(
+                                    key: vm.customRegisterKey,
+                                    currentInput: $vm.customRegisterValueInput
+                                )
+
+                                InspectorRow(label: "값 읽기 · 쓰기") {
                                     let isReadOnly = ESCI2RegisterGuide.info(for: vm.customRegisterKey)?.access == .readOnly
                                     HStack(spacing: 6) {
-                                        TextField("값", text: $vm.customRegisterValueInput)
+                                        TextField("정수 값", text: $vm.customRegisterValueInput)
                                             .textFieldStyle(.roundedBorder)
                                             .frame(width: 96)
                                             .disabled(isReadOnly)
-                                        Button("읽기") { vm.inspectRegister() }
-                                        Button("쓰기") { vm.writeCustomRegister() }
+                                        Button("기기에서 읽기") { vm.inspectRegister() }
+                                        Button("기기에 쓰기") { vm.writeCustomRegister() }
                                             .buttonStyle(.borderedProminent)
                                             .disabled(isReadOnly)
                                     }
                                 }
+
                                 if !vm.inspectedRegisterSummary.isEmpty {
                                     Text(vm.inspectedRegisterSummary)
                                         .font(.system(size: sheetScale.secondarySize, design: .monospaced))
                                         .foregroundStyle(.secondary)
+                                        .padding(8)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
                                 }
                             }
                             .onAppear { vm.loadRegisterKeysIfNeeded() }
@@ -1215,34 +1475,114 @@ public struct DeviceUtilitySheet: View {
             }
             .environment(\.uiScale, sheetScale)
         }
-        .frame(minWidth: 660, idealWidth: 740, minHeight: 540, idealHeight: 620)
+        .frame(minWidth: 660, idealWidth: 740, minHeight: 540, idealHeight: 660)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private static func formatOffsetMM(_ steps: Int) -> String {
+        if steps == 0 { return "0.0 mm (0)" }
+        return String(format: "%+.1f mm (%+d)", Double(steps) * 0.1, steps)
+    }
+
+    private static func formatDriveScale(_ steps: Int) -> String {
+        if steps == 0 { return "표준 100% (0)" }
+        return String(format: "%+.2f%% (%+d)", Double(steps) * 0.05, steps)
     }
 }
 
 struct RegisterGuidePanel: View {
     @Environment(\.uiScale) private var ui
     let key: String
+    @Binding var currentInput: String
 
     var body: some View {
         if let info = ESCI2RegisterGuide.info(for: key) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
                     Text(info.title)
                         .font(.system(size: ui.labelSize, weight: .semibold))
                     Spacer()
+                    Text(info.category.rawValue)
+                        .font(.system(size: ui.badgeSize, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.secondary.opacity(0.12)))
                     Text(info.access.rawValue)
                         .font(.system(size: ui.badgeSize, weight: .semibold))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                        .background(Capsule().fill(info.access == .readOnly ? Color.secondary.opacity(0.15) : Color.accentColor.opacity(0.18)))
                 }
+
                 Text(info.summary)
                     .font(.system(size: ui.secondarySize))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
+
+                if !info.plainTip.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "lightbulb.fill")
+                            .font(.caption)
+                            .foregroundStyle(.yellow)
+                            .padding(.top, 1)
+                        Text(info.plainTip)
+                            .font(.system(size: ui.badgeSize))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.08)))
+                }
+
+                if info.visualKind != .none {
+                    RegisterVisualPreviewCard(
+                        key: info.key,
+                        kind: info.visualKind,
+                        currentInput: currentInput
+                    )
+                }
+
+                if info.access != .readOnly && !info.presets.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("빠른 값 선택 (클릭하면 아래 입력칸에 자동 채움)")
+                            .font(.system(size: ui.badgeSize, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(info.presets) { preset in
+                                    let isSelected = Int(currentInput.trimmingCharacters(in: .whitespaces)) == preset.rawValue
+                                    Button {
+                                        currentInput = "\(preset.rawValue)"
+                                    } label: {
+                                        Text(preset.label)
+                                            .font(.system(size: ui.badgeSize, weight: isSelected ? .semibold : .regular))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 6)
+                                                    .fill(isSelected ? Color.accentColor : Color.secondary.opacity(0.16))
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(preset.detail)
+                                }
+                            }
+                        }
+                        if let activePreset = info.presets.first(where: { $0.rawValue == Int(currentInput.trimmingCharacters(in: .whitespaces)) }) {
+                            Text("선택한 값 설명: \(activePreset.detail)")
+                                .font(.system(size: ui.badgeSize))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                }
+
+                Divider()
                 InfoKeyValueRow(key: "값 의미", value: info.valueGuide)
                 InfoKeyValueRow(key: "앱 기본값", value: info.appDefault)
+                InfoKeyValueRow(key: "내부 키 이름", value: info.key)
             }
             .padding(11)
             .background(
@@ -1250,7 +1590,7 @@ struct RegisterGuidePanel: View {
                     .fill(Color.secondary.opacity(0.07))
             )
         } else {
-            Text("설명이 등록되지 않은 레지스터입니다. '읽기'로 현재값·허용 범위를 확인하세요.")
+            Text("설명이 등록되지 않은 레지스터입니다. '기기에서 읽기'로 현재값·허용 범위를 확인하세요.")
                 .font(.system(size: ui.secondarySize))
                 .foregroundStyle(.secondary)
         }
@@ -1282,13 +1622,14 @@ struct StepperRow: View {
     @Binding var value: Int
     let range: ClosedRange<Int>
     var step: Int = 1
+    var valueFormatter: ((Int) -> String)? = nil
 
     var body: some View {
         HStack {
             Text(label)
                 .font(.system(size: ui.labelSize))
             Spacer()
-            Text("\(value)")
+            Text(valueFormatter?(value) ?? "\(value)")
                 .font(.system(size: ui.labelSize).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 40, alignment: .trailing)

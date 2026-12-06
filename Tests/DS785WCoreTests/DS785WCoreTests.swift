@@ -5,6 +5,8 @@ import ImageIO
 import UniformTypeIdentifiers
 import PDFKit
 import Vision
+@testable import ScannerDriverKit
+@testable import DocumentScanPipeline
 @testable import DS785WCore
 
 final class DS785WCoreTests: XCTestCase {
@@ -1085,15 +1087,15 @@ final class DS785WCoreTests: XCTestCase {
             print(String(format: "BENCH %-34@ %8.1f ms", label as NSString, (CFAbsoluteTimeGetCurrent() - start) * 1000))
         }
         var cropped = raw
-        try t("crop (600dpi frame)") { cropped = VisionProPipeline.cropToPaperSheet(raw, dpi: 600) }
-        try t("skew estimate (edges+content)") { _ = VisionProPipeline.estimateDocumentSkew(rawImage: raw, croppedImage: cropped, platenBG: nil) }
+        t("crop (600dpi frame)") { cropped = VisionProPipeline.cropToPaperSheet(raw, dpi: 600) }
+        t("skew estimate (edges+content)") { _ = VisionProPipeline.estimateDocumentSkew(rawImage: raw, croppedImage: cropped, platenBG: nil) }
         var developed = cropped
-        try t("ISP (guided+retinex+USM)") {
+        t("ISP (guided+retinex+USM)") {
             developed = pipeline.developSensorRAWOnMac(cropped, dpi: 600, toneProfile: .adaptiveWhitePaper, colorMode: .color24,
                                                       unsharpIntensity: 0.26, extraBleedSuppression: 0.22, whiteBorderPx: 28)
         }
         var upscaled = developed
-        try t("Lanczos 600->1200") { upscaled = ESCI2Session.resampleLanczos(developed, scaleX: 2, scaleY: 2) }
+        t("Lanczos 600->1200") { upscaled = ESCI2Session.resampleLanczos(developed, scaleX: 2, scaleY: 2) }
         try t("full page (processAndSave, PDF)") {
             _ = try pipeline.processAndSave(
                 pages: [ScannedPage(pageIndex: 1, paperSerial: 1, surface: .front, cgImage: raw, dpi: 600)],
@@ -2473,6 +2475,744 @@ final class DS785WCoreTests: XCTestCase {
         } / n
         return (mean, sqrt(variance), gray.min() ?? 0)
     }
+
+    func testUSBPushScanReadyAndInterruptEventPolling() throws {
+        // Minimal valid JPEG payload for end-of-scan STAT drain verification
+        let tinyJPEG = try makeHardwareJPEGData(width: 240, height: 320, fillWhite: true)
+        let mock = StrictDS785WFirmwareMockTransport(streamedJPEG: tinyJPEG)
+        let session = NativeESCI2Session(testingTransport: mock, target: .usb(locationID: 0x00231000, name: "EPSON DS-785W"))
+
+        try session.open(capture: true)
+        XCTAssertTrue(session.supportsPushScanReady, "DS-785W INFO #SRD must set supportsPushScanReady")
+        XCTAssertFalse(session.panelPushScanReady)
+
+        // First poll automatically enters SRDY #ON and decodes 0x01 0x02 (button #2)
+        mock.queuedInterruptPackets.append(Data([0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        let ev1 = session.pollPushScanEvent(interruptTimeoutMs: 10)
+        XCTAssertEqual(ev1, .scanRequested(buttonID: 2))
+        XCTAssertTrue(session.panelPushScanReady)
+        XCTAssertEqual(mock.receivedSRDYParams, ["#ON "])
+
+        // 0x04 0x00 (Push Scan connection request with no button byte) defaults to button #1
+        mock.queuedInterruptPackets.append(Data([0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        XCTAssertEqual(session.pollPushScanEvent(interruptTimeoutMs: 10), .scanRequested(buttonID: 1))
+
+        // 0x83 (status change interrupt) refreshes STAT and returns .statusChanged
+        mock.queuedInterruptPackets.append(Data([0x83, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        XCTAssertEqual(session.pollPushScanEvent(interruptTimeoutMs: 10), .statusChanged)
+
+        // STAT #PB d002 fallback when interrupt queue is empty
+        mock.queuedStatPushButtonID = 2
+        XCTAssertEqual(session.pollPushScanEvent(interruptTimeoutMs: 10, includeStatCheck: true), .scanRequested(buttonID: 2))
+
+        // Performing a scan drains trailing STAT cleanly
+        let statsBeforeScan = mock.statCallCount
+        let pages = try session.performScan(parameters: ScanParameters(dpi: 300, duplex: true, colorMode: .color24))
+        XCTAssertEqual(pages.count, 2)
+        XCTAssertGreaterThanOrEqual(mock.statCallCount, statsBeforeScan + 2, "performScan must run pre-scan STAT and post-scan ADF STAT drain")
+
+        // Closing session sends SRDY #OFF cleanly before FIN
+        session.close()
+        XCTAssertEqual(mock.receivedSRDYParams, ["#ON ", "#OFF"])
+    }
+
+    func testWiFiPushScanKeepaliveAndSOAPTriggerServer() throws {
+        // 1. Parse NetScanMonitor v3 announcement (02 06) and verify exact 02 07 keepalive wire format
+        var v3Announcement = Data(repeating: 0, count: 20)
+        v3Announcement[0] = 0x02
+        v3Announcement[1] = 0x06
+        v3Announcement[11] = 0x2A // seq = 0x2A
+        let svc = Data("EpsonNetScan".utf8)
+        v3Announcement[16] = 0; v3Announcement[17] = 0; v3Announcement[18] = 0; v3Announcement[19] = UInt8(svc.count)
+        v3Announcement.append(svc)
+        v3Announcement.append(0x00)
+        let pidRec = Data("PID 01A3".utf8)
+        v3Announcement.append(UInt8(pidRec.count))
+        v3Announcement.append(pidRec)
+        v3Announcement.append(0x00)
+        let tagRec = Data("Ver,ClientName,IPAddress,EventPort,Group".utf8)
+        v3Announcement.append(UInt8(tagRec.count))
+        v3Announcement.append(tagRec)
+        v3Announcement.append(0x00)
+        v3Announcement.append(0x00)
+
+        guard let parsedV3 = NativePushScanListener.parsePrinterAnnouncement(v3Announcement) else {
+            XCTFail("Failed to parse v3 02 06 announcement")
+            return
+        }
+        XCTAssertEqual(parsedV3.seq, 0x2A)
+        XCTAssertEqual(parsedV3.productName, "PID 01A3")
+        XCTAssertEqual(parsedV3.requestedTags, ["Ver", "ClientName", "IPAddress", "EventPort", "Group"])
+
+        let chosenV3 = NativePushScanListener.chooseKeepaliveTags(announcement: parsedV3)
+        XCTAssertEqual(chosenV3.version, "3.0")
+        let keepaliveV3 = NativePushScanListener.buildKeepalivePacket(
+            clientName: "My MacBook Pro",
+            ipAddress: "192.168.0.50",
+            eventPort: 2968,
+            destID: 0x02,
+            language: "en",
+            seq: parsedV3.seq,
+            tags: chosenV3.tags
+        )
+        XCTAssertEqual(keepaliveV3[0], 0x02)
+        XCTAssertEqual(keepaliveV3[1], 0x07)
+        XCTAssertEqual(Int(keepaliveV3[4]), keepaliveV3.count)
+        XCTAssertEqual(keepaliveV3[11], 0x2A)
+        XCTAssertEqual(keepaliveV3[13], 0x02)
+        XCTAssertEqual(String(decoding: keepaliveV3[14..<16], as: UTF8.self), "en")
+        let expectedKV = "(Ver=3.0),(ClientName=My-MacBook-Pro),(IPAddress=192.168.0.50),(EventPort=2968),(Group=0)"
+        let encodedLen = (Int(keepaliveV3[16]) << 24) | (Int(keepaliveV3[17]) << 16) | (Int(keepaliveV3[18]) << 8) | Int(keepaliveV3[19])
+        XCTAssertEqual(encodedLen, expectedKV.utf8.count)
+        XCTAssertEqual(String(decoding: keepaliveV3[20..<(keepaliveV3.count - 1)], as: UTF8.self), expectedKV)
+        XCTAssertEqual(keepaliveV3.last, 0x00)
+
+        // 2. Verify v2 announcement (no Ver tag, non-DS PID)
+        var v2Announcement = Data(repeating: 0, count: 20)
+        v2Announcement[0] = 0x02; v2Announcement[1] = 0x06; v2Announcement[11] = 0x07
+        v2Announcement.append(0x00) // empty svc string NUL
+        let v2Tags = Data("ClientName,IPAddress,EventPort".utf8)
+        v2Announcement.append(UInt8(v2Tags.count))
+        v2Announcement.append(v2Tags)
+        v2Announcement.append(0x00)
+        v2Announcement.append(0x00)
+        let parsedV2 = try XCTUnwrap(NativePushScanListener.parsePrinterAnnouncement(v2Announcement))
+        let chosenV2 = NativePushScanListener.chooseKeepaliveTags(announcement: parsedV2)
+        XCTAssertEqual(chosenV2.version, "2.0")
+        XCTAssertEqual(chosenV2.tags, ["ClientName", "IPAddress", "EventPort"])
+
+        // 3. Sandbox-safe AF_UNIX socketpair test of the exact TCP HTTP/SOAP server handler
+        let testSubnet = LocalPrivateSubnet(
+            interfaceName: "en1",
+            address: 0xC0A8_0008,
+            netmask: 0xFFFF_FF00,
+            ipString: "192.168.0.8"
+        )
+        let listener = NativePushScanListener(
+            clientName: "TestMac",
+            tcpPort: 0,
+            udpPort: 0,
+            enableMulticastUDP: false,
+            allowedScannerIP: nil,
+            enableV3JobControl: false,
+            allowedSubnetsOverride: [testSubnet]
+        )
+        let receivedTriggers = LockedBox<[WiFiPushScanTrigger]>([])
+        listener.onPushScanTriggered = { trigger in
+            receivedTriggers.mutate { $0.append(trigger) }
+        }
+
+        func sendOverSocketPair(_ payload: String) throws -> String {
+            var sv: [Int32] = [-1, -1]
+            XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+            let clientFD = sv[0]
+            let serverFD = sv[1]
+            defer { Darwin.close(clientFD) }
+
+            let serverDone = expectation(description: "server handled connection")
+            DispatchQueue.global(qos: .userInitiated).async {
+                listener.processAcceptedConnectionForTesting(fd: serverFD, peerIP: "192.168.0.77")
+                serverDone.fulfill()
+            }
+
+            let data = Data(payload.utf8)
+            _ = data.withUnsafeBytes { raw in Darwin.send(clientFD, raw.baseAddress!, data.count, 0) }
+            Darwin.shutdown(clientFD, SHUT_WR)
+
+            var out = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.recv(clientFD, &buf, buf.count, 0)
+                if n <= 0 { break }
+                out.append(contentsOf: buf[0..<n])
+            }
+            wait(for: [serverDone], timeout: 3.0)
+            return String(decoding: out, as: UTF8.self)
+        }
+
+        // Send JobList request with space-before-colon Epson headers
+        let jobListBody = """
+        <?xml version="1.0" ?>
+        <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>
+        <p:JobList xmlns:p="http://schema.epson.net/EpsonNet/Scan/2004/pushscan">
+        <ProductNameIn>PID 01A3</ProductNameIn>
+        <CapabilityIn>JOB_V3</CapabilityIn>
+        </p:JobList></s:Body></s:Envelope>
+        """
+        let jobListReq = "POST /PushScan HTTP/1.0\r\nContent-Length : \(jobListBody.utf8.count)\r\nx-protocol-version : 3.00\r\nx-uid : 41\r\n\r\n" + jobListBody
+        let jobListResp = try sendOverSocketPair(jobListReq)
+        XCTAssertTrue(jobListResp.contains("x-uid : 41"))
+        XCTAssertTrue(jobListResp.contains("x-protocol-version : 3.00"))
+        XCTAssertTrue(jobListResp.contains("<StatusOut>OK</StatusOut>"))
+        XCTAssertTrue(jobListResp.contains("<CapabilityOut>JOB_V3</CapabilityOut>"))
+
+        // Send PushScan with PushScanIDIn=02 (simplex PDF)
+        let push1Body = """
+        <?xml version="1.0" ?>
+        <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>
+        <p:PushScan xmlns:p="http://schema.epson.net/EpsonNet/Scan/2004/pushscan">
+        <ProductNameIn>PID 01A3</ProductNameIn>
+        <PushScanIDIn>02</PushScanIDIn>
+        </p:PushScan></s:Body></s:Envelope>
+        """
+        let push1Req = "POST /PushScan HTTP/1.0\r\nContent-Length : \(push1Body.utf8.count)\r\nx-protocol-version : 3.00\r\nx-uid : 42\r\n\r\n" + push1Body
+        let push1Resp = try sendOverSocketPair(push1Req)
+        XCTAssertTrue(push1Resp.contains("x-uid : 42"))
+        XCTAssertTrue(push1Resp.contains("<StatusOut>OK</StatusOut>"))
+
+        // Send PushScan with JobNumberIn=2 (no PushScanIDIn)
+        let push2Body = """
+        <?xml version="1.0" ?>
+        <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>
+        <p:PushScan xmlns:p="http://schema.epson.net/EpsonNet/Scan/2004/pushscan">
+        <ProductNameIn>PID 01A3</ProductNameIn>
+        <JobNumberIn>2</JobNumberIn>
+        </p:PushScan></s:Body></s:Envelope>
+        """
+        let push2Req = "POST /PushScan HTTP/1.0\r\nContent-Length : \(push2Body.utf8.count)\r\nx-protocol-version : 3.00\r\nx-uid : 43\r\n\r\n" + push2Body
+        let push2Resp = try sendOverSocketPair(push2Req)
+        XCTAssertTrue(push2Resp.contains("x-uid : 43"))
+        XCTAssertTrue(push2Resp.contains("<StatusOut>OK</StatusOut>"))
+
+        let triggers = receivedTriggers.value
+        XCTAssertEqual(triggers.count, 2)
+        XCTAssertEqual(triggers[0].peerIP, "192.168.0.77")
+        XCTAssertEqual(triggers[0].duplexOverride, false)
+        XCTAssertEqual(triggers[0].action, "pdf")
+        XCTAssertEqual(triggers[1].jobNumber, 2)
+        XCTAssertNil(triggers[1].duplexOverride)
+    }
+
+    func testPushScanInboundSecurityHardening() throws {
+        let lanSubnet = LocalPrivateSubnet(
+            interfaceName: "en1",
+            address: 0xC0A8_0008, // 192.168.0.8
+            netmask: 0xFFFF_FF00, // /24
+            ipString: "192.168.0.8"
+        )
+
+        // 1. Strict subnet authorization: reject WAN, CGNAT, loopback, multicast, broadcast, self, and off-subnet private IPs
+        let rejectedIPs = [
+            "222.107.244.58", "8.8.8.8", "100.64.0.10", "127.0.0.1",
+            "239.255.255.253", "192.168.0.0", "192.168.0.255",
+            "192.168.0.8", "192.168.1.31", "10.0.0.5", "not-an-ip", ""
+        ]
+        for badIP in rejectedIPs {
+            XCTAssertFalse(
+                LocalPrivateSubnet.isAuthorizedPeerIP(badIP, allowedScannerIP: nil, subnets: [lanSubnet]),
+                "Unauthorized IP '\(badIP)' must be rejected"
+            )
+        }
+        XCTAssertTrue(LocalPrivateSubnet.isAuthorizedPeerIP("192.168.0.31", allowedScannerIP: nil, subnets: [lanSubnet]))
+        XCTAssertFalse(LocalPrivateSubnet.isAuthorizedPeerIP("192.168.0.77", allowedScannerIP: "192.168.0.31", subnets: [lanSubnet]))
+        XCTAssertTrue(LocalPrivateSubnet.isAuthorizedPeerIP("192.168.0.31", allowedScannerIP: "192.168.0.31", subnets: [lanSubnet]))
+        // Even with allowedScannerIP misconfigured to a public IP, WAN peers remain blocked
+        XCTAssertFalse(LocalPrivateSubnet.isAuthorizedPeerIP("222.107.244.99", allowedScannerIP: "222.107.244.99", subnets: [lanSubnet]))
+
+        // 2. TCP handler drops unauthorized peers, non-POST methods, oversized Content-Length, and non-Epson products
+        let listener = NativePushScanListener(
+            clientName: "SecTestMac",
+            tcpPort: 0,
+            udpPort: 0,
+            enableMulticastUDP: false,
+            allowedScannerIP: nil,
+            enableV3JobControl: false,
+            allowedSubnetsOverride: [lanSubnet]
+        )
+        let receivedTriggers = LockedBox<[WiFiPushScanTrigger]>([])
+        listener.onPushScanTriggered = { trigger in
+            receivedTriggers.mutate { $0.append(trigger) }
+        }
+
+        func sendRaw(_ payload: String, from peerIP: String) -> String {
+            var sv: [Int32] = [-1, -1]
+            XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+            let clientFD = sv[0]
+            let serverFD = sv[1]
+            defer { Darwin.close(clientFD) }
+
+            let done = expectation(description: "handled \(peerIP)")
+            DispatchQueue.global(qos: .userInitiated).async {
+                listener.processAcceptedConnectionForTesting(fd: serverFD, peerIP: peerIP)
+                done.fulfill()
+            }
+
+            let data = Data(payload.utf8)
+            _ = data.withUnsafeBytes { raw in Darwin.send(clientFD, raw.baseAddress!, data.count, 0) }
+            Darwin.shutdown(clientFD, SHUT_WR)
+
+            var out = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.recv(clientFD, &buf, buf.count, 0)
+                if n <= 0 { break }
+                out.append(contentsOf: buf[0..<n])
+            }
+            wait(for: [done], timeout: 3.0)
+            return String(decoding: out, as: UTF8.self)
+        }
+
+        let validPushBody = """
+        <?xml version="1.0" ?>
+        <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>
+        <p:PushScan xmlns:p="http://schema.epson.net/EpsonNet/Scan/2004/pushscan">
+        <ProductNameIn>PID 01A3</ProductNameIn><PushScanIDIn>12</PushScanIDIn>
+        </p:PushScan></s:Body></s:Envelope>
+        """
+        let validPushReq = "POST /PushScan HTTP/1.0\r\nContent-Length : \(validPushBody.utf8.count)\r\nx-protocol-version : 3.00\r\nx-uid : 9\r\n\r\n" + validPushBody
+
+        // Public WAN and off-subnet peers receive zero bytes and trigger nothing
+        XCTAssertEqual(sendRaw(validPushReq, from: "222.107.244.99"), "")
+        XCTAssertEqual(sendRaw(validPushReq, from: "10.0.0.5"), "")
+
+        // Non-POST and oversized Content-Length are aborted immediately
+        XCTAssertEqual(sendRaw("GET /PushScan HTTP/1.0\r\n\r\n", from: "192.168.0.31"), "")
+        XCTAssertEqual(sendRaw("POST /PushScan HTTP/1.0\r\nContent-Length : 99999\r\n\r\nhello", from: "192.168.0.31"), "")
+
+        // Non-Epson product tag is rejected
+        let rogueBody = """
+        <?xml version="1.0" ?>
+        <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>
+        <p:PushScan xmlns:p="http://schema.epson.net/EpsonNet/Scan/2004/pushscan">
+        <ProductNameIn>EvilScanner</ProductNameIn><PushScanIDIn>12</PushScanIDIn>
+        </p:PushScan></s:Body></s:Envelope>
+        """
+        let rogueReq = "POST /PushScan HTTP/1.0\r\nContent-Length : \(rogueBody.utf8.count)\r\nx-uid : 10\r\n\r\n" + rogueBody
+        XCTAssertEqual(sendRaw(rogueReq, from: "192.168.0.31"), "")
+        XCTAssertTrue(receivedTriggers.value.isEmpty)
+
+        // Header / XML output sanitization strips CRLF, angle brackets, and malicious tags
+        let sanitizedResp = String(
+            decoding: NativePushScanListener.buildPushScanHTTPResponse(
+                xuid: "42\r\nX-Injected: evil",
+                status: "OK<script>",
+                protocolVersion: "3.00\r\nEvil",
+                capabilities: ["JOB_V3", "BAD<TAG>", "ALSO&BAD", "OK_CAP-1"]
+            ),
+            as: UTF8.self
+        )
+        XCTAssertFalse(sanitizedResp.contains("X-Injected"))
+        XCTAssertFalse(sanitizedResp.contains("<script>"))
+        XCTAssertFalse(sanitizedResp.contains("BAD<TAG>"))
+        XCTAssertFalse(sanitizedResp.contains("ALSO&BAD"))
+        XCTAssertTrue(sanitizedResp.contains("<CapabilityOut>JOB_V3</CapabilityOut>"))
+        XCTAssertTrue(sanitizedResp.contains("<CapabilityOut>OK_CAP-1</CapabilityOut>"))
+
+        // 3. UDP anti-amplification: reject public IP, bare 12-byte probes, and rapid seq-cycling within cooldown
+        let bareProbe = Data([0x02, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
+        XCTAssertFalse(listener.processUDPDatagramForTesting(bareProbe, from: "192.168.0.31"))
+
+        func makeValidAnnouncement(seq: UInt8) -> Data {
+            var d = Data(repeating: 0, count: 20)
+            d[0] = 0x02; d[1] = 0x06; d[11] = seq
+            let svc = Data("EpsonNetScan".utf8)
+            d[19] = UInt8(svc.count)
+            d.append(svc); d.append(0x00)
+            let pid = Data("PID 01A3".utf8)
+            d.append(UInt8(pid.count)); d.append(pid); d.append(0x00)
+            d.append(0x00)
+            return d
+        }
+        XCTAssertFalse(listener.processUDPDatagramForTesting(makeValidAnnouncement(seq: 1), from: "222.107.244.99"))
+        XCTAssertTrue(listener.processUDPDatagramForTesting(makeValidAnnouncement(seq: 1), from: "192.168.0.31"))
+        // Immediately cycling seq=2 from same IP is blocked by 3s per-peer cooldown
+        XCTAssertFalse(listener.processUDPDatagramForTesting(makeValidAnnouncement(seq: 2), from: "192.168.0.31"))
+
+        // 4. NativeESCI2Session wire identity verification & oversized reply length rejection
+        let tinyJPEG = try makeHardwareJPEGData(width: 120, height: 120, fillWhite: true)
+        let validMock = StrictDS785WFirmwareMockTransport(streamedJPEG: tinyJPEG)
+        let validSession = NativeESCI2Session(testingTransport: validMock, target: .network(host: "192.168.0.31"))
+        try validSession.open(capture: false)
+        XCTAssertTrue(validSession.isVerifiedDS785WScanner)
+        XCTAssertEqual(validSession.parsedWireProductName, "DS-785W")
+        validSession.close()
+
+        let rogueMock = RogueUnverifiedMockTransport(productName: "EvilFakePrinter", oversizedInfoReply: false)
+        let rogueSession = NativeESCI2Session(testingTransport: rogueMock, target: .network(host: "192.168.0.99"))
+        try rogueSession.open(capture: false)
+        XCTAssertFalse(rogueSession.isVerifiedDS785WScanner)
+        rogueSession.close()
+
+        let missingPrdMock = RogueUnverifiedMockTransport(productName: nil, oversizedInfoReply: false)
+        let missingPrdSession = NativeESCI2Session(testingTransport: missingPrdMock, target: .network(host: "192.168.0.99"))
+        try missingPrdSession.open(capture: false)
+        XCTAssertFalse(missingPrdSession.isVerifiedDS785WScanner, "Default productName must never pass wire identity verification")
+        missingPrdSession.close()
+
+        let oversizedMock = RogueUnverifiedMockTransport(productName: nil, oversizedInfoReply: true)
+        let oversizedSession = NativeESCI2Session(testingTransport: oversizedMock, target: .network(host: "192.168.0.99"))
+        try oversizedSession.open(capture: false)
+        // Oversized INFO reply (x0FFFFFFF) must be rejected without crashing or allocating 268 MB
+        XCTAssertFalse(oversizedSession.isVerifiedDS785WScanner)
+        XCTAssertFalse(oversizedMock.didReadOversizedBody, "Transport must reject oversized header length before calling read(exact:)")
+        oversizedSession.close()
+    }
+
+    func testMultiSheetDuplexContinuesPastZeroLeftCountAndTunesWiFiJPEG() throws {
+        // 1. Hardware JPEG quality stays Q98 over USB (600dpi Mac Direct) and adapts down to Q86..92 over Wi-Fi
+        let usbMetrics = NetworkLinkMetrics(rttMs: 0.8, throughputBytesPerSec: 30_000_000, stallCount: 0)
+        XCTAssertEqual(
+            AdaptiveTransferTuner.recommendedHardwareJPEGQuality(
+                requested: 98, isMacDirect: true, targetDPI: 600, hwDPI: 600, isNetwork: false, metrics: usbMetrics
+            ),
+            98
+        )
+        let fastWiFi = NetworkLinkMetrics(rttMs: 3.5, throughputBytesPerSec: 8_000_000, stallCount: 0)
+        XCTAssertEqual(
+            AdaptiveTransferTuner.recommendedHardwareJPEGQuality(
+                requested: 98, isMacDirect: true, targetDPI: 600, hwDPI: 600, isNetwork: true, metrics: fastWiFi
+            ),
+            92
+        )
+        let normalWiFi = NetworkLinkMetrics(rttMs: 12.0, throughputBytesPerSec: 3_200_000, stallCount: 0)
+        XCTAssertEqual(
+            AdaptiveTransferTuner.recommendedHardwareJPEGQuality(
+                requested: 98, isMacDirect: true, targetDPI: 600, hwDPI: 600, isNetwork: true, metrics: normalWiFi
+            ),
+            90
+        )
+        let slowWiFi = NetworkLinkMetrics(rttMs: 42.0, throughputBytesPerSec: 1_200_000, stallCount: 1)
+        XCTAssertEqual(
+            AdaptiveTransferTuner.recommendedHardwareJPEGQuality(
+                requested: 98, isMacDirect: true, targetDPI: 600, hwDPI: 600, isNetwork: true, metrics: slowWiFi
+            ),
+            86
+        )
+
+        // 2. Multi-sheet Wi-Fi duplex scan (3 sheets = 6 sides) where DS-785W sends `#pen #lft d000` + `#nrd BUSY`
+        // between sheets while SDRAM drains over Wi-Fi: must capture all 6 sides instead of stopping at 2!
+        let tinyJPEG = try makeHardwareJPEGData(width: 240, height: 320, fillWhite: true)
+        let mock = StrictDS785WFirmwareMockTransport(
+            streamedJPEG: tinyJPEG,
+            isNetwork: true,
+            linkMetrics: normalWiFi,
+            totalSheets: 3
+        )
+        let session = NativeESCI2Session(testingTransport: mock, target: .network(host: "192.168.0.31"))
+        try session.open(capture: true)
+        defer { session.close() }
+
+        let pages = try session.performScan(
+            parameters: ScanParameters(
+                pipelineMode: .macDirectISP,
+                dpi: 600,
+                duplex: true,
+                colorMode: .autoColor,
+                jpegQuality: 98
+            )
+        )
+        XCTAssertEqual(pages.count, 6, "Multi-sheet duplex scan must continue past inter-sheet `#lft d000` until `#err ADF PE`")
+        XCTAssertEqual(mock.lastSentJPEGQuality, 90, "600 dpi Wi-Fi scan should use adaptive Q90 instead of 20MB/side Q98")
+
+        // 3. 600 dpi initial CIS shading calibration can emit empty `IMG x0000000 #---` headers for >3.1s
+        // before Sheet 1 reaches the sensor: must NOT abort prematurely at 3.0s with 0 pages!
+        let slowStartMetrics = NetworkLinkMetrics(rttMs: 50.0, throughputBytesPerSec: 3_000_000, stallCount: 0)
+        let slowStartMock = StrictDS785WFirmwareMockTransport(
+            streamedJPEG: tinyJPEG,
+            isNetwork: true,
+            linkMetrics: slowStartMetrics,
+            totalSheets: 1
+        )
+        slowStartMock.initialEmptyIMGPollsBeforeFirstPage = 50 // ~3.4s of empty IMG headers before Sheet 1 #pst
+        let slowSession = NativeESCI2Session(testingTransport: slowStartMock, target: .network(host: "192.168.0.31"))
+        try slowSession.open(capture: true)
+        defer { slowSession.close() }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let slowPages = try slowSession.performScan(
+            parameters: ScanParameters(pipelineMode: .macDirectISP, dpi: 600, duplex: true, colorMode: .autoColor)
+        )
+        let elapsed = CFAbsoluteTimeGetCurrent() - t0
+        XCTAssertGreaterThan(elapsed, 3.05, "Test must span beyond old 3.0s cutoff")
+        XCTAssertEqual(slowPages.count, 2, "Startup calibration >3s must still deliver Sheet 1 instead of failing with 0 pages")
+    }
+
+    func testPushScanFollowsLastActivePresetAndMigratesLegacyButtonIDs() throws {
+        // 1. Legacy v10 config had fast-300 pinned to button 1 and hq-600 pinned to button 2
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ds785w-push-preset-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var legacyFast = ScanPreset.builtInDefaults[0]
+        legacyFast.assignedButtonID = 1
+        var legacyHQ = ScanPreset.builtInDefaults[1]
+        legacyHQ.assignedButtonID = 2
+        let legacyCfg = DS785WAppConfig(
+            schemaVersion: 10,
+            defaultPresetID: "hq-600",
+            presets: [legacyFast, legacyHQ]
+        )
+        let enc = JSONEncoder()
+        let rawJSON = try enc.encode(legacyCfg)
+        try rawJSON.write(to: tempDir.appendingPathComponent("config.json"), options: .atomic)
+
+        // 2. Loading via ScanPresetStore migrates v10 -> v11 and clears legacy factory button IDs
+        let customStore = ScanPresetStore(customDirectory: tempDir)
+        let migrated = customStore.load()
+        XCTAssertEqual(migrated.schemaVersion, 11)
+        XCTAssertNil(migrated.presets.first(where: { $0.id == "fast-300" })?.assignedButtonID)
+        XCTAssertNil(migrated.presets.first(where: { $0.id == "hq-600" })?.assignedButtonID)
+
+        // 3. With hq-600 active, touchscreen Push Scan (buttonID = 1) runs 600 dpi instead of 300 dpi
+        let controller = DS785WController.shared
+        let resolved600 = controller.resolveActivePresetForAutomation(explicitButtonID: 1, storeOverride: customStore)
+        XCTAssertEqual(resolved600?.id, "hq-600")
+        XCTAssertEqual(resolved600?.scanParameters.dpi, 600)
+
+        // 4. Switching defaultPresetID to fast-300 immediately switches Push Scan to 300 dpi
+        var updated = migrated
+        updated.defaultPresetID = "fast-300"
+        customStore.save(updated)
+        let resolved300 = controller.resolveActivePresetForAutomation(explicitButtonID: 1, storeOverride: customStore)
+        XCTAssertEqual(resolved300?.id, "fast-300")
+        XCTAssertEqual(resolved300?.scanParameters.dpi, 300)
+
+        // 5. Live workingPreset in StudioViewModel (e.g. 600 dpi + simplex tweak) takes immediate effect
+        var liveCustom = ScanPreset.builtInDefaults[1]
+        liveCustom.scanParameters.duplex = false
+        controller.setActiveWorkingPreset(liveCustom)
+        defer { controller.setActiveWorkingPreset(nil) }
+        let resolvedLive = controller.resolveActivePresetForAutomation(explicitButtonID: nil, storeOverride: nil)
+        XCTAssertEqual(resolvedLive?.id, "hq-600")
+        XCTAssertEqual(resolvedLive?.scanParameters.dpi, 600)
+        XCTAssertEqual(resolvedLive?.scanParameters.duplex, false)
+    }
+
+    func testAdaptiveNetworkBufferAndPollingScalesWithLinkSpeed() throws {
+        // 1. USB always keeps full 1 MB bulk chunks & tight 1.5 ms polling
+        let usbMetrics = NetworkLinkMetrics(rttMs: 0.8, throughputBytesPerSec: 30_000_000, stallCount: 0)
+        XCTAssertEqual(AdaptiveTransferTuner.recommendedBufferSize(isNetwork: false, metrics: usbMetrics), 1_048_576)
+        XCTAssertEqual(AdaptiveTransferTuner.recommendedPollDelay(isNetwork: false, metrics: usbMetrics, consecutiveEmptyPolls: 1), 0.0015, accuracy: 0.0001)
+
+        // 2. Fast 5 GHz Wi-Fi (3 ms RTT, 8 MB/s) -> 256 KB buffer, ~6 ms poll
+        let fastWiFi = NetworkLinkMetrics(rttMs: 3.0, throughputBytesPerSec: 8_000_000, stallCount: 0)
+        XCTAssertEqual(AdaptiveTransferTuner.recommendedBufferSize(isNetwork: true, metrics: fastWiFi), 262_144)
+        XCTAssertEqual(AdaptiveTransferTuner.recommendedPollDelay(isNetwork: true, metrics: fastWiFi, consecutiveEmptyPolls: 1), 0.006, accuracy: 0.0005)
+
+        // 3. Medium Wi-Fi (14 ms RTT, 2.2 MB/s) -> 64 KB buffer, ~12 ms poll
+        let medWiFi = NetworkLinkMetrics(rttMs: 14.0, throughputBytesPerSec: 2_200_000, stallCount: 0)
+        XCTAssertEqual(AdaptiveTransferTuner.recommendedBufferSize(isNetwork: true, metrics: medWiFi), 65_536)
+        let medPoll = AdaptiveTransferTuner.recommendedPollDelay(isNetwork: true, metrics: medWiFi, consecutiveEmptyPolls: 1)
+        XCTAssertGreaterThan(medPoll, 0.010)
+        XCTAssertLessThan(medPoll, 0.015)
+
+        // 4. Slow / congested Wi-Fi (55 ms RTT, 350 KB/s, stallCount=1) -> 16 KB buffer, >= 45 ms poll, and backoff on empty polls
+        let slowWiFi = NetworkLinkMetrics(rttMs: 55.0, throughputBytesPerSec: 350_000, stallCount: 1)
+        XCTAssertEqual(AdaptiveTransferTuner.recommendedBufferSize(isNetwork: true, metrics: slowWiFi), 16_384)
+        let slowPoll1 = AdaptiveTransferTuner.recommendedPollDelay(isNetwork: true, metrics: slowWiFi, consecutiveEmptyPolls: 1)
+        let slowPoll20 = AdaptiveTransferTuner.recommendedPollDelay(isNetwork: true, metrics: slowWiFi, consecutiveEmptyPolls: 20)
+        XCTAssertGreaterThanOrEqual(slowPoll1, 0.045)
+        XCTAssertGreaterThan(slowPoll20, slowPoll1)
+        XCTAssertLessThanOrEqual(slowPoll20, 0.080)
+
+        // 5. Background eSCL watch interval automatically stretches on slow Wi-Fi
+        XCTAssertEqual(AdaptiveTransferTuner.recommendedBackgroundWatchInterval(baseSeconds: 2.5, metrics: fastWiFi), 2.5, accuracy: 0.01)
+        XCTAssertGreaterThanOrEqual(AdaptiveTransferTuner.recommendedBackgroundWatchInterval(baseSeconds: 2.5, metrics: slowWiFi), 4.5)
+
+        // 6. Verify NativeESCI2Session sends the adapted `#BSZ` in `PARA` over a mock slow Wi-Fi transport
+        let tinyJPEG = try makeHardwareJPEGData(width: 240, height: 320, fillWhite: true)
+        let slowMock = StrictDS785WFirmwareMockTransport(
+            streamedJPEG: tinyJPEG,
+            isNetwork: true,
+            linkMetrics: NetworkLinkMetrics(rttMs: 36.0, throughputBytesPerSec: 0, stallCount: 0)
+        )
+        let netSession = NativeESCI2Session(testingTransport: slowMock, target: .network(host: "192.168.0.55"))
+        try netSession.open(capture: true)
+        _ = try netSession.performScan(parameters: ScanParameters(dpi: 300, duplex: true, colorMode: .color24))
+        XCTAssertEqual(slowMock.lastSentBufferSize, 32_768, "Slow 36ms Wi-Fi session must dynamically shrink #BSZ to 32 KB")
+    }
+
+    private func makeHardwareJPEGData(width: Int, height: Int, fillWhite: Bool) throws -> Data {
+        var rgba = [UInt8](repeating: fillWhite ? 250 : 120, count: width * height * 4)
+        for i in stride(from: 3, to: rgba.count, by: 4) { rgba[i] = 255 }
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: &rgba,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        let img = ctx.makeImage()!
+        let mutable = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(mutable, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw NSError(domain: "TestJPEG", code: 1)
+        }
+        CGImageDestinationAddImage(dest, img, nil)
+        CGImageDestinationFinalize(dest)
+        return mutable as Data
+    }
+    func testAllSettingsAndRegistersHavePlainKoreanGuidesAndVisualCoverage() {
+        // 1. Every supported register key & curated catalog key must have a Korean guide + plainTip.
+        let requiredKeys = Array(Set(NativeESCI2Session.supportedRegisterKeys + ESCI2Key.curatedCatalog.map(\.key)))
+        XCTAssertGreaterThanOrEqual(requiredKeys.count, 35)
+        for key in requiredKeys {
+            guard let info = ESCI2RegisterGuide.info(for: key) else {
+                XCTFail("Missing ESCI2RegisterGuide entry for key: \(key)")
+                continue
+            }
+            XCTAssertFalse(info.title.isEmpty, "Empty title for \(key)")
+            XCTAssertFalse(info.summary.isEmpty, "Empty summary for \(key)")
+            XCTAssertFalse(info.plainTip.isEmpty, "Empty plainTip for \(key)")
+            // Titles must stay plain Korean without raw wire tags like #CRP / #ADF / #eDC / #LAM / #APL
+            XCTAssertFalse(info.title.contains("#"), "Title for \(key) should not contain raw wire code: \(info.title)")
+        }
+
+        // 2. Category filtering partitions all supported register keys cleanly.
+        let allFiltered = ESCI2RegisterGuide.filteredKeys(NativeESCI2Session.supportedRegisterKeys, category: .all)
+        XCTAssertEqual(allFiltered.count, NativeESCI2Session.supportedRegisterKeys.count)
+        let nonAllCount = ESCI2RegisterInfo.Category.allCases
+            .filter { $0 != .all }
+            .reduce(0) { acc, cat in
+                acc + ESCI2RegisterGuide.filteredKeys(NativeESCI2Session.supportedRegisterKeys, category: cat).count
+            }
+        XCTAssertEqual(nonAllCount, NativeESCI2Session.supportedRegisterKeys.count)
+
+        // 3. Key writable enum/boolean registers must provide >= 2 clickable value presets.
+        let presetRequiredKeys = [
+            ESCI2Key.xResolution, ESCI2Key.colorFormat, ESCI2Key.jpegQuality, ESCI2Key.gammaMode,
+            ESCI2Key.autoCropping, ESCI2Key.autoCroppingInscribed, ESCI2Key.overScan, ESCI2Key.skewCorrection,
+            ESCI2Key.doubleFeedDetection, ESCI2Key.adfPaperProtection, ESCI2Key.laminatedPaperMode,
+            ESCI2Key.sensorGlassDirtSensitivity, ESCI2Key.powerSaveTime, ESCI2Key.powerOffTime
+        ]
+        for key in presetRequiredKeys {
+            let info = ESCI2RegisterGuide.info(for: key)
+            XCTAssertGreaterThanOrEqual(info?.presets.count ?? 0, 2, "Expected >=2 presets for \(key)")
+        }
+
+        // 4. Pixel-based register previews and skewed sample renderer must return valid CGImages.
+        for (kind, sampleVal) in [
+            (ESCI2RegisterInfo.VisualKind.gammaCurve, 4),
+            (ESCI2RegisterInfo.VisualKind.gammaCurve, 3),
+            (ESCI2RegisterInfo.VisualKind.jpegCompression, 92),
+            (ESCI2RegisterInfo.VisualKind.jpegCompression, 30),
+            (ESCI2RegisterInfo.VisualKind.colorFormat, 1800),
+            (ESCI2RegisterInfo.VisualKind.colorFormat, 2056),
+            (ESCI2RegisterInfo.VisualKind.colorFormat, 264),
+            (ESCI2RegisterInfo.VisualKind.resolutionDPI, 300),
+            (ESCI2RegisterInfo.VisualKind.resolutionDPI, 600)
+        ] {
+            let preview = OptionPreviewRenderer.renderRegisterPixelPreview(kind: kind, inputValue: sampleVal)
+            XCTAssertNotNil(preview, "Expected pixel preview for \(kind) value \(sampleVal)")
+            XCTAssertGreaterThan(preview?.before.width ?? 0, 16)
+            XCTAssertGreaterThan(preview?.after.width ?? 0, 16)
+            XCTAssertFalse(preview?.beforeLabel.isEmpty ?? true)
+            XCTAssertFalse(preview?.afterLabel.isEmpty ?? true)
+        }
+
+        let skewed = OptionPreviewRenderer.renderSkewedSample(angleDegrees: 3.4)
+        let paperOnly = OptionPreviewRenderer.renderSkewedSample(angleDegrees: 0.0, innerTiltDegrees: 1.6)
+        let straight = OptionPreviewRenderer.renderSkewedSample(angleDegrees: 0.0)
+        XCTAssertEqual(skewed.width, OptionPreviewRenderer.sampleWidth)
+        XCTAssertEqual(paperOnly.height, OptionPreviewRenderer.sampleHeight)
+        XCTAssertEqual(straight.width, OptionPreviewRenderer.sampleWidth)
+    }
+
+    func testThreeLayerArchitectureDriverProtocolMultiModelAndOutputFormats() throws {
+        // 1. Phase 1: Typed domain errors replace raw magic codes & Korean string matching
+        XCTAssertTrue(DS785WBridgeError.adfPaperEmpty.isADFPaperEmpty)
+        XCTAssertTrue(DS785WBridgeError.isPaperEmpty(DS785WBridgeError.scannerOpenFailed(code: 302)))
+        XCTAssertTrue(DS785WBridgeError.transportTimeout(seconds: 35).isRetryableTransportFailure)
+        XCTAssertTrue(DS785WBridgeError.deviceBusy.isRetryableTransportFailure)
+        XCTAssertFalse(DS785WBridgeError.adfPaperEmpty.isRetryableTransportFailure)
+        XCTAssertFalse(DS785WBridgeError.unverifiedDevice(displayName: "Rogue").isRetryableTransportFailure)
+
+        // 2. Phase 1: Unified `ScannerDriverSession` protocol & zero temp-dir allocation in pure native mode
+        let mockTransport = MockESCI2ScannerTransport()
+        let nativeWrapper = ESCI2Session(nativeTransportForTesting: mockTransport)
+        XCTAssertEqual(nativeWrapper.backendKind, .nativeESCI2)
+        XCTAssertFalse(nativeWrapper.hasAllocatedWorkFolderForTesting, "Pure native ESCI2Session must not allocate an unused legacy ObjC temp directory on disk")
+        try nativeWrapper.open(capture: true)
+        let caps = nativeWrapper.queryCapabilities()
+        XCTAssertTrue(caps.isVerifiedHardwareIdentity)
+        XCTAssertTrue(caps.supportsDuplex)
+        nativeWrapper.close()
+
+        let esclSession = ESCLDriverSession(host: "192.168.0.50", port: 80, useHTTPS: false)
+        XCTAssertEqual(esclSession.backendKind, .esclAirScan)
+        XCTAssertFalse(esclSession.isVerifiedScannerIdentity, "eSCL lacks ESC/I-2 INFO #PRD identity verification")
+
+        // 3. Phase 1: `HardwareCaptureSpec` strictly separates optical hardware params from Mac pipeline params
+        var combinedParams = ScanParameters(
+            pipelineMode: .macDirectISP,
+            dpi: 1200,
+            duplex: true,
+            colorMode: .autoColor,
+            rawOverrides: [ESCI2Key.functionalUnitType: ScannerFunctionalUnit.flatbed.rawValue]
+        )
+        let flatbedSpec = HardwareCaptureSpec(from: combinedParams)
+        XCTAssertEqual(flatbedSpec.unit, .flatbed)
+        XCTAssertEqual(flatbedSpec.opticalDPI, 600, "HardwareCaptureSpec must clamp 1200 software upscale to 600 optical DPI")
+        XCTAssertEqual(flatbedSpec.pixelFormat, .rgb24)
+        XCTAssertFalse(flatbedSpec.duplex, "Flatbed unit must disable duplex automatically")
+        XCTAssertEqual(flatbedSpec.maxPages, 1)
+
+        // 4. Phase 3: Multi-model `ScannerModelRegistry` supports DS-785W + Epson DS series + custom profiles
+        let registry = ScannerModelRegistry()
+        XCTAssertEqual(registry.usbProfiles.first?.id, ScannerModelProfile.ds785w.id, "DS-785W must stay first in USB priority")
+        XCTAssertEqual(registry.matchingUSBProfile(vendorID: 0x04B8, productID: 0x01A3)?.id, "epson-ds-785w")
+        XCTAssertEqual(registry.matchingWireProfile(productName: "DS-570W")?.id, "epson-ds-570w")
+        XCTAssertEqual(registry.matchingWireProfile(productName: "DS-1660W")?.supportedUnits.contains(.flatbed), true)
+        let custom = ScannerModelProfile(
+            id: "custom-test-scanner",
+            displayName: "Test Scanner Pro",
+            vendorID: 0x1234,
+            productID: 0x5678,
+            wireModelTokens: ["TESTPRO"],
+            supportedUnits: [.adf, .flatbed]
+        )
+        registry.register(custom)
+        XCTAssertEqual(registry.matchingWireProfile(productName: "TESTPRO-900")?.id, "custom-test-scanner")
+
+        // 5. Phase 3: Output formats (PDF / PNG / JPEG / TIFF) are no longer forcibly overwritten by ScanPresetStore or CLIParser
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ds785w-arch-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = ScanPresetStore(customDirectory: tempDir)
+        var cfg = store.load()
+        cfg.presets[0].outputRule.format = .multiPageTIFF
+        cfg.showMenuBarExtra = false
+        cfg.hideDockIconWhenClosed = true
+        store.save(cfg)
+        let reloaded = store.load()
+        XCTAssertEqual(reloaded.presets[0].outputRule.format, .multiPageTIFF, "User-chosen TIFF format must persist across reload")
+        XCTAssertFalse(reloaded.showMenuBarExtra)
+        XCTAssertTrue(reloaded.hideDockIconWhenClosed)
+
+        let cliArgs = CLIArguments.parse(["ds785w", "fast", "--format", "png", "--unit", "flatbed"])
+        let parsedPreset = try CLIParser.applyOverrides(cliArgs, to: ScanPreset.builtInDefaults[0])
+        XCTAssertEqual(parsedPreset.outputRule.format, .losslessPNGFolder)
+        XCTAssertEqual(parsedPreset.captureSpec.unit, .flatbed)
+        XCTAssertFalse(parsedPreset.captureSpec.duplex)
+
+        // 6. Phase 3: LaunchAgentManager generates valid plist & installs/uninstalls cleanly in isolated directory
+        let agentsDir = tempDir.appendingPathComponent("LaunchAgents", isDirectory: true)
+        XCTAssertFalse(LaunchAgentManager.isInstalled(in: agentsDir))
+        let plistURL = try LaunchAgentManager.install(
+            executablePath: "/opt/homebrew/bin/ds785w",
+            in: agentsDir,
+            loadWithLaunchctl: false
+        )
+        XCTAssertTrue(LaunchAgentManager.isInstalled(in: agentsDir))
+        let plistRaw = try Data(contentsOf: plistURL)
+        let plistObj = try PropertyListSerialization.propertyList(from: plistRaw, format: nil) as? [String: Any]
+        XCTAssertEqual(plistObj?["Label"] as? String, LaunchAgentManager.label)
+        try LaunchAgentManager.uninstall(in: agentsDir, unloadWithLaunchctl: false)
+        XCTAssertFalse(LaunchAgentManager.isInstalled(in: agentsDir))
+
+        // 7. Phase 1/2: `DS785WController` accepts headless `HostEnvironmentHooks` & pluggable `ScanOutputSink`
+        struct RecordingSink: ScanOutputSink {
+            let id = "test-recording-sink"
+            func didWriteScanOutput(_ summary: PipelineOutputSummary, routing: OutputRoutingRule) async throws {}
+        }
+        let isolatedController = DS785WController(store: store, hostHooks: .noOp)
+        isolatedController.registerOutputSink(RecordingSink())
+        XCTAssertEqual(isolatedController.registeredOutputSinkIDs(), ["test-recording-sink"])
+        combinedParams.dpi = 300
+        XCTAssertEqual(HardwareCaptureSpec(from: combinedParams).opticalDPI, 300)
+    }
 }
 
 /// Minimal thread-safe box for collecting callback values in tests.
@@ -2637,12 +3377,16 @@ private final class MockESCI2ScannerTransport: ESCI2ByteTransport {
                 h.append(ESCI2WireCodec.encodeFourCC("#pen") + ESCI2WireCodec.encodeDecimal(16) + ESCI2WireCodec.encodeDecimal(12))
                 h.append(ESCI2WireCodec.encodeFourCC("#lft") + ESCI2WireCodec.encodeDecimal(1))
                 appendReply(cmd: "IMG ", headerTokens: h, payload: rawPayload)
-            } else {
+            } else if imgStep == 1 {
+                imgStep = 2
                 var h = ESCI2WireCodec.encodeFourCC("#typ") + ESCI2WireCodec.encodeFourCC("IMGB")
                 h.append(ESCI2WireCodec.encodeFourCC("#pst") + ESCI2WireCodec.encodeDecimal(16) + ESCI2WireCodec.encodeDecimal(2) + ESCI2WireCodec.encodeDecimal(12))
                 h.append(ESCI2WireCodec.encodeFourCC("#pen") + ESCI2WireCodec.encodeDecimal(16) + ESCI2WireCodec.encodeDecimal(12))
                 h.append(ESCI2WireCodec.encodeFourCC("#lft") + ESCI2WireCodec.encodeDecimal(0))
                 appendReply(cmd: "IMG ", headerTokens: h, payload: rawPayload)
+            } else {
+                let h = ESCI2WireCodec.encodeFourCC("#err") + ESCI2WireCodec.encodeFourCC("ADF ") + ESCI2WireCodec.encodeFourCC("PE  ")
+                appendReply(cmd: "IMG ", headerTokens: h)
             }
 
         default:
@@ -2654,8 +3398,10 @@ private final class MockESCI2ScannerTransport: ESCI2ByteTransport {
 /// Strict DS-785W firmware `05.20.NE15Q4` mock: reproduces multi-section `#ADF` INFO/CAPA and rejects
 /// unsupported tags (`#DBP`, `#SIE`, `#QIT`, `#CTR`, `#BRT`, `#THR`) or `#ACQ` width > 8.50" with `#par FAIL`.
 private final class StrictDS785WFirmwareMockTransport: ESCI2ByteTransport {
-    let isNetworkTransport = false
+    let isNetworkTransport: Bool
+    let currentLinkMetrics: NetworkLinkMetrics
     private let streamedJPEG: Data
+    private let totalSheets: Int
     private var mode = 0
     private var pendingCommand: String?
     private var pendingParamLen = 0
@@ -2664,13 +3410,33 @@ private final class StrictDS785WFirmwareMockTransport: ESCI2ByteTransport {
     private var imgStep = 0
     var lastParaAccepted: Bool?
     var lastSentADFSubtokens = Set<String>()
+    var lastSentBufferSize: Int?
+    var lastSentJPEGQuality: Int?
+    var receivedSRDYParams: [String] = []
+    var queuedInterruptPackets: [Data] = []
+    var queuedStatPushButtonID: Int?
+    var statCallCount = 0
+    var initialEmptyIMGPollsBeforeFirstPage = 0
 
-    init(streamedJPEG: Data) {
+    init(
+        streamedJPEG: Data,
+        isNetwork: Bool = false,
+        linkMetrics: NetworkLinkMetrics = NetworkLinkMetrics(rttMs: 1.0, throughputBytesPerSec: 0, stallCount: 0),
+        totalSheets: Int = 1
+    ) {
         self.streamedJPEG = streamedJPEG
+        self.isNetworkTransport = isNetwork
+        self.currentLinkMetrics = linkMetrics
+        self.totalSheets = max(1, totalSheets)
     }
 
     func open() throws {}
     func close() { mode = 0 }
+
+    func readInterrupt(maxLength: Int, timeoutMs: UInt32) throws -> Data? {
+        guard !queuedInterruptPackets.isEmpty else { return nil }
+        return Data(queuedInterruptPackets.removeFirst().prefix(maxLength))
+    }
 
     func write(_ data: Data, committedReadLength: Int) throws {
         if data.count == 2 && data[0] == 0x1C {
@@ -2758,6 +3524,10 @@ private final class StrictDS785WFirmwareMockTransport: ESCI2ByteTransport {
             p.append(ESCI2WireCodec.encodeFourCC("#PRD") + ESCI2WireCodec.encodeData(Data("DS-785W".utf8)))
             p.append(ESCI2WireCodec.encodeFourCC("#PRV") + ESCI2WireCodec.encodeData(Data("05.20.NE15Q4".utf8)))
             p.append(ESCI2WireCodec.encodeFourCC("#DSZ") + ESCI2WireCodec.encodeInt(1536))
+            p.append(ESCI2WireCodec.encodeFourCC("#SRD"))
+            p.append(ESCI2WireCodec.encodeFourCC("#JOB") + ESCI2WireCodec.encodeFourCC("LIST")
+                + ESCI2WireCodec.encodeFourCC("STD ") + ESCI2WireCodec.encodeFourCC("AFM ")
+                + ESCI2WireCodec.encodeFourCC("CONT") + ESCI2WireCodec.encodeFourCC("END "))
             appendReply(cmd: "INFO", payload: p)
 
         case (_, "CAPA"):
@@ -2790,7 +3560,20 @@ private final class StrictDS785WFirmwareMockTransport: ESCI2ByteTransport {
             appendReply(cmd: "CAPA", payload: p)
 
         case (_, "STAT"):
-            appendReply(cmd: "STAT")
+            statCallCount += 1
+            if let btn = queuedStatPushButtonID {
+                queuedStatPushButtonID = nil
+                let p = ESCI2WireCodec.encodeFourCC("#PB ") + ESCI2WireCodec.encodeDecimal(btn)
+                appendReply(cmd: "STAT", payload: p)
+            } else {
+                appendReply(cmd: "STAT")
+            }
+
+        case (1, "SRDY"):
+            if let param, param.count >= 4 {
+                receivedSRDYParams.append(String(decoding: param.prefix(4), as: UTF8.self))
+            }
+            appendReply(cmd: "SRDY")
 
         case (1, "PARA"):
             var ok = true
@@ -2807,6 +3590,8 @@ private final class StrictDS785WFirmwareMockTransport: ESCI2ByteTransport {
                     if !sub.contains("DPLX") || !sub.contains("PEDT") { ok = false }
                 }
                 if k == "#ACQ", args.count >= 4, let w = args[2].intValue { acqW = w }
+                if k == "#BSZ", let bsz = args.first?.intValue { lastSentBufferSize = bsz }
+                if k == "#JPG", let q = args.first?.intValue { lastSentJPEGQuality = q }
             }
             // Reject width > 8.50" * dpi (exact DS-785W hardware rule)
             if acqW > Int((8.50 * Double(dpi)).rounded(.down)) { ok = false }
@@ -2825,23 +3610,103 @@ private final class StrictDS785WFirmwareMockTransport: ESCI2ByteTransport {
             appendReply(cmd: "TRDT")
 
         case (1, "IMG "):
-            if imgStep == 0 {
-                imgStep = 1
+            if initialEmptyIMGPollsBeforeFirstPage > 0 {
+                initialEmptyIMGPollsBeforeFirstPage -= 1
+                appendReply(cmd: "IMG ")
+                return
+            }
+            // Per sheet: step%3 == 0 -> IMGA (#lft d001), step%3 == 1 -> IMGB (#lft d000, or #err PE on final sheet),
+            // step%3 == 2 -> inter-sheet `#nrd BUSY` while the next sheet feeds into the CIS sensor.
+            let sheetIdx = imgStep / 3
+            let phase = imgStep % 3
+            imgStep += 1
+
+            if sheetIdx >= totalSheets {
+                let h = ESCI2WireCodec.encodeFourCC("#err") + ESCI2WireCodec.encodeFourCC("ADF ") + ESCI2WireCodec.encodeFourCC("PE  ")
+                appendReply(cmd: "IMG ", headerTokens: h)
+            } else if phase == 0 {
                 var h = ESCI2WireCodec.encodeFourCC("#typ") + ESCI2WireCodec.encodeFourCC("IMGA")
                 h.append(ESCI2WireCodec.encodeFourCC("#pst") + ESCI2WireCodec.encodeInt(5100) + ESCI2WireCodec.encodeDecimal(0) + ESCI2WireCodec.encodeDecimal(0))
                 h.append(ESCI2WireCodec.encodeFourCC("#pen")) // bare 4-byte #pen with no width/height tokens
                 h.append(ESCI2WireCodec.encodeFourCC("#lft") + ESCI2WireCodec.encodeDecimal(1))
                 appendReply(cmd: "IMG ", headerTokens: h, payload: streamedJPEG)
-            } else {
+            } else if phase == 1 {
                 var h = ESCI2WireCodec.encodeFourCC("#typ") + ESCI2WireCodec.encodeFourCC("IMGB")
                 h.append(ESCI2WireCodec.encodeFourCC("#pst") + ESCI2WireCodec.encodeInt(5100) + ESCI2WireCodec.encodeDecimal(0) + ESCI2WireCodec.encodeDecimal(0))
-                h.append(ESCI2WireCodec.encodeFourCC("#pen")) // bare #pen combined with #err ADF  PE  
-                h.append(ESCI2WireCodec.encodeFourCC("#err") + ESCI2WireCodec.encodeFourCC("ADF ") + ESCI2WireCodec.encodeFourCC("PE  "))
+                h.append(ESCI2WireCodec.encodeFourCC("#pen"))
+                h.append(ESCI2WireCodec.encodeFourCC("#lft") + ESCI2WireCodec.encodeDecimal(0))
+                if sheetIdx == totalSheets - 1 {
+                    h.append(ESCI2WireCodec.encodeFourCC("#err") + ESCI2WireCodec.encodeFourCC("ADF ") + ESCI2WireCodec.encodeFourCC("PE  "))
+                }
                 appendReply(cmd: "IMG ", headerTokens: h, payload: streamedJPEG)
+            } else {
+                let h = ESCI2WireCodec.encodeFourCC("#nrd") + ESCI2WireCodec.encodeFourCC("BUSY")
+                appendReply(cmd: "IMG ", headerTokens: h)
             }
 
         default:
             appendReply(cmd: cmd)
         }
+    }
+}
+
+private final class RogueUnverifiedMockTransport: ESCI2ByteTransport {
+    let isNetworkTransport = true
+    let productName: String?
+    let oversizedInfoReply: Bool
+    var didReadOversizedBody = false
+    private var responseQueue = Data()
+
+    init(productName: String?, oversizedInfoReply: Bool) {
+        self.productName = productName
+        self.oversizedInfoReply = oversizedInfoReply
+    }
+
+    func open() throws {}
+    func close() {}
+
+    func write(_ data: Data, committedReadLength: Int) throws {
+        if data.count == 2 && data[0] == 0x1C {
+            responseQueue.append(0x06)
+            return
+        }
+        guard data.count >= 12 else { return }
+        let cmd = String(decoding: data[0..<4], as: UTF8.self)
+        if cmd == "INFO" {
+            if oversizedInfoReply {
+                var hdr = ESCI2WireCodec.encodeFourCC("INFO")
+                hdr.append(ESCI2WireCodec.encodeHex(0x0FFF_FFFF))
+                while hdr.count < 64 { hdr.append(ESCI2WireCodec.encodeFourCC("#---")) }
+                responseQueue.append(hdr.prefix(64))
+                return
+            }
+            var p = Data()
+            if let prod = productName {
+                p.append(ESCI2WireCodec.encodeFourCC("#PRD") + ESCI2WireCodec.encodeData(Data(prod.utf8)))
+            }
+            var hdr = ESCI2WireCodec.encodeFourCC("INFO")
+            hdr.append(ESCI2WireCodec.encodeHex(p.count))
+            while hdr.count < 64 { hdr.append(ESCI2WireCodec.encodeFourCC("#---")) }
+            responseQueue.append(hdr.prefix(64))
+            responseQueue.append(p)
+            return
+        }
+        var hdr = ESCI2WireCodec.encodeFourCC(cmd)
+        hdr.append(ESCI2WireCodec.encodeHex(0))
+        while hdr.count < 64 { hdr.append(ESCI2WireCodec.encodeFourCC("#---")) }
+        responseQueue.append(hdr.prefix(64))
+    }
+
+    func read(exact length: Int) throws -> Data {
+        if length > 1_000_000 {
+            didReadOversizedBody = true
+            throw DS785WBridgeError.scannerOpenFailed(code: 202)
+        }
+        guard responseQueue.count >= length else {
+            throw DS785WBridgeError.scannerOpenFailed(code: 202)
+        }
+        let out = Data(responseQueue.prefix(length))
+        responseQueue.removeFirst(length)
+        return out
     }
 }

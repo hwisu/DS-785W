@@ -27,7 +27,7 @@ not affiliated with Seiko Epson Corporation.
 - To install when macOS prompts: **right-click the `.pkg` → Open**, or run in
   Terminal:
   ```sh
-  sudo installer -pkg ~/Downloads/DS-785W-1.2.1.pkg -target /
+  sudo installer -pkg ~/Downloads/DS-785W-1.3.0.pkg -target /
   ```
 - No background daemons, login items, or kernel extensions are installed.
 
@@ -62,6 +62,22 @@ not affiliated with Seiko Epson Corporation.
   - Built-in before/after preview rendered by the exact scan pipeline, with
     **Full Page / 1:1 Text & Bleed / 1:1 Diagram & Halftone** zoom, a pure
     `#FFFFFF` white reference frame, and live pixel measurements.
+- **Native USB & Wi-Fi Push Scan with Hardened Private-LAN Security:**
+  Press the scanner's physical touchscreen Scan button over USB (`SRDY #ON` +
+  USB Interrupt IN) or Wi-Fi (UDP/TCP 2968 bound strictly to private/link-local
+  subnets, never public WAN interfaces, with ESC/I-2 hardware identity
+  verification and automatic last-used preset tracking).
+- **Adaptive Wi-Fi Transfer & Multi-Format Output:** Dynamically tunes Wi-Fi
+  buffer size (`#BSZ`), polling cadence, and 600 dpi hardware JPEG quality to
+  match live network speed; supports **Searchable PDF**, **PNG folder**, **JPEG
+  folder**, and **Multi-page TIFF** outputs plus optional menu-bar / background
+  `LaunchAgent` residency (`ds785w agent install`).
+- **Visual Before/After Guides & 3-Layer Modular Architecture:** Plain-Korean
+  settings & hardware register guides with live pixel before/after previews,
+  interactive mechanical offset & glass-dirt diagrams, and clickable value
+  presets; cleanly separated into `ScannerDriverKit` (pure `AppKit`-free driver
+  with multi-model registry & streaming eSCL), `DocumentScanPipeline` (ISP,
+  Vision OCR, exporters), and `DS785WCore` / `DS785WStudio`.
 - **Hardware Maintenance & Counters:** Read roller kit counts, jam counts,
   top/drive offsets, sleep/power-off timers, glass dirt sensitivity, and run
   hardware cleaning/calibration directly from the Device Settings sheet or CLI.
@@ -110,7 +126,7 @@ make test
 # Build release app & CLI
 make build
 
-# Build universal bilingual .pkg installer (outputs build/DS-785W-1.2.1.pkg)
+# Build universal bilingual .pkg installer (outputs build/DS-785W-1.3.0.pkg)
 make pkg
 
 # Install or uninstall locally

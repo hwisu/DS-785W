@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ScannerDriverKit
 import Vision
 
 /// Page-level geometry options: punch-hole removal and automatic 90°-step rotation.

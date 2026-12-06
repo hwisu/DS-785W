@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ScannerDriverKit
 
 /// Result of paper-and-content skew estimation. Positive radians = sheet rotated counter-clockwise on screen.
 public struct DocumentSkewEstimate: Sendable, Equatable {

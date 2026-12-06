@@ -1,9 +1,10 @@
 import Foundation
 import ObjectiveC
-import Accelerate
 import CoreGraphics
+import CoreServices
 import ImageIO
-import AppKit
+
+public typealias ScannerDriverError = DS785WBridgeError
 
 public enum DS785WBridgeError: LocalizedError {
     case frameworksNotInstalled(missing: [String])
@@ -16,6 +17,44 @@ public enum DS785WBridgeError: LocalizedError {
     case noScannerFound
     case usbScannerNotFound
     case wifiScannerNotFound
+    // Typed hardware/driver domain errors (replacing raw magic numbers and string-matching control flow)
+    case adfPaperEmpty
+    case paperJam
+    case doubleFeedDetected
+    case coverOpen
+    case deviceBusy
+    case transportTimeout(seconds: Int)
+    case unverifiedDevice(displayName: String)
+
+    public var isRetryableTransportFailure: Bool {
+        switch self {
+        case .interfaceOpenFailed, .deviceBusy, .transportTimeout:
+            return true
+        case let .scannerOpenFailed(code), let .scannerCaptureFailed(code):
+            return [101, 202, 203, 300, 304].contains(code)
+        default:
+            return false
+        }
+    }
+
+    public var isADFPaperEmpty: Bool {
+        switch self {
+        case .adfPaperEmpty:
+            return true
+        case let .scannerOpenFailed(code):
+            return code == 302
+        default:
+            return false
+        }
+    }
+
+    public static func isRetryable(_ error: Error) -> Bool {
+        (error as? DS785WBridgeError)?.isRetryableTransportFailure ?? false
+    }
+
+    public static func isPaperEmpty(_ error: Error) -> Bool {
+        (error as? DS785WBridgeError)?.isADFPaperEmpty ?? false
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -34,11 +73,25 @@ public enum DS785WBridgeError: LocalizedError {
         case let .scanFailed(message):
             return "스캔 오류: \(message)"
         case .noScannerFound:
-            return "연결된 Epson DS-785W 스캐너를 찾지 못했습니다 (USB 및 Wi-Fi)."
+            return "연결된 스캐너를 찾지 못했습니다 (USB 및 Wi-Fi)."
         case .usbScannerNotFound:
-            return "USB로 연결된 Epson DS-785W를 찾지 못했습니다. USB 케이블과 스캐너 전원을 확인해 주세요."
+            return "USB로 연결된 스캐너를 찾지 못했습니다. USB 케이블과 스캐너 전원을 확인해 주세요."
         case .wifiScannerNotFound:
-            return "Wi-Fi 네트워크에서 Epson DS-785W를 찾지 못했습니다. 전원 및 IP 설정을 확인해 주세요."
+            return "Wi-Fi 네트워크에서 스캐너를 찾지 못했습니다. 전원 및 IP 설정을 확인해 주세요."
+        case .adfPaperEmpty:
+            return "스캔 오류: 수신된 페이지가 없습니다. 급지대(ADF)에 용지를 넣어주세요."
+        case .paperJam:
+            return "스캔 오류: 용지 걸림(Paper Jam)이 감지되었습니다. 커버를 열고 용지를 제거해 주세요."
+        case .doubleFeedDetected:
+            return "스캔 오류: 두 장이 겹쳐 들어가는 이중 급지가 감지되었습니다."
+        case .coverOpen:
+            return "스캔 오류: 스캐너 덮개가 열려 있습니다. 덮개를 닫아 주세요."
+        case .deviceBusy:
+            return "스캔 오류: 스캐너가 다른 작업을 처리 중이거나 다른 프로그램이 점유 중입니다."
+        case let .transportTimeout(seconds):
+            return "스캐너가 \(seconds)초 동안 응답하지 않습니다. 스캐너 전원·절전 상태와 USB/Wi-Fi 연결을 확인하고, 다른 프로그램이 스캐너를 사용 중이면 종료한 뒤 다시 시도하세요."
+        case let .unverifiedDevice(displayName):
+            return "검증되지 않은 네트워크 기기(\(displayName))의 Push Scan 요청을 차단했습니다."
         }
     }
 
@@ -168,6 +221,16 @@ enum ObjCInvoke {
             return -1
         }
         typealias Fn = @convention(c) (AnyObject, Selector, UInt8) -> Int32
+        return unsafeBitCast(imp, to: Fn.self)(target, sel, arg)
+    }
+
+    static func int32WithBool(_ target: AnyObject, _ selectorName: String, _ arg: Bool) -> Int32 {
+        let sel = NSSelectorFromString(selectorName)
+        guard target.responds(to: sel),
+              let imp = class_getMethodImplementation(object_getClass(target), sel) else {
+            return -1
+        }
+        typealias Fn = @convention(c) (AnyObject, Selector, Bool) -> Int32
         return unsafeBitCast(imp, to: Fn.self)(target, sel, arg)
     }
 
@@ -509,6 +572,16 @@ public enum ScannerMonitorCoordinator {
         return try body()
     }
 
+    private static let hookLock = NSLock()
+    private static var _runningProcessIDsProvider: (@Sendable (String) -> [pid_t])?
+
+    /// Injectable hook so desktop apps can provide `NSRunningApplication` PID lookup without linking `AppKit` in `ScannerDriverKit`.
+    public static func setRunningProcessIDsProvider(_ provider: (@Sendable (String) -> [pid_t])?) {
+        hookLock.withLock {
+            _runningProcessIDsProvider = provider
+        }
+    }
+
     private static func setUSBMonitorSuspended(_ suspended: Bool, target: ScannerConnectionTarget?) {
         var didSignalDO = false
 
@@ -528,11 +601,10 @@ public enum ScannerMonitorCoordinator {
         }
 
         // 2. Only fall back to AppleEvents when Mach DO channel was not registered (avoids multi-second AE waits).
-        if !didSignalDO {
+        if !didSignalDO, let pidProvider = hookLock.withLock({ _runningProcessIDsProvider }) {
             for bundleID in residentMonitorBundleIDs {
-                let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-                for app in apps {
-                    let targetDesc = NSAppleEventDescriptor(processIdentifier: app.processIdentifier)
+                for pid in pidProvider(bundleID) {
+                    let targetDesc = NSAppleEventDescriptor(processIdentifier: pid)
                     let event = NSAppleEventDescriptor(
                         eventClass: epsonEventClass,
                         eventID: mutexEventID,
@@ -658,13 +730,19 @@ private final class ESCI2DelegateProxy: NSObject {
     func scannerDidDisconnect(_ scanner: AnyObject) {}
 
     @objc(scannerDidNotifyStatusChange:)
-    func scannerDidNotifyStatusChange(_ scanner: AnyObject) {}
+    func scannerDidNotifyStatusChange(_ scanner: AnyObject) {
+        session?.scannerDidNotifyStatusChange(scanner)
+    }
 
     @objc(scannerDidRequestPushScanConnection:)
-    func scannerDidRequestPushScanConnection(_ scanner: AnyObject) {}
+    func scannerDidRequestPushScanConnection(_ scanner: AnyObject) {
+        session?.scannerDidRequestPushScanConnection(scanner)
+    }
 
     @objc(scannerDidRequestStop:)
-    func scannerDidRequestStop(_ scanner: AnyObject) {}
+    func scannerDidRequestStop(_ scanner: AnyObject) {
+        session?.scannerDidRequestStop(scanner)
+    }
 }
 
 /// Lightweight, Sendable raw scan payload extracted in `<1ms` inside `didScanToScannedImageHandle:`
@@ -725,11 +803,12 @@ public final class ESCI2Session: NSObject {
     private var nativeSession: NativeESCI2Session?
     private var interfaceObj: NSObject?
     private var scannerObj: NSObject?
-    private let workFolderURL: URL
+    /// Temporary spool directory only allocated when backed by legacy Objective-C `Scanner.framework`.
+    /// Pure native ESC/I-2 sessions leave this `nil` (zero temp directory disk I/O).
+    private let workFolderURL: URL?
     /// Heap-allocated Objective-C `NSString` strongly pinned for the full lifetime of `ESCI2Scanner`.
-    /// Required because `ESScanner`'s `workFolder` property uses unretained (`assign`) MRC storage,
-    /// so passing an autoreleased Swift `String as NSString` bridge wrapper causes a UAF `SIGSEGV` in `GetTemporaryFile` on page 2+.
-    private let workFolderObj: NSString
+    /// Required because `ESScanner`'s `workFolder` property uses unretained (`assign`) MRC storage.
+    private let workFolderObj: NSString?
     private let delegateProxy = ESCI2DelegateProxy()
     private var didScheduleFolderCleanup = false
     private var isCaptured = false
@@ -737,6 +816,11 @@ public final class ESCI2Session: NSObject {
     public var isSessionOpenAndCaptured: Bool {
         if let native = nativeSession { return native.isSessionOpenAndCaptured }
         return isOpen && isCaptured
+    }
+    internal var isUsingNativeBackend: Bool { nativeSession != nil }
+    internal var hasAllocatedWorkFolderForTesting: Bool { workFolderURL != nil }
+    internal func nativeCapabilitiesSnapshot() -> ScannerCapabilities? {
+        nativeSession?.queryCapabilities()
     }
 
     private let pageLock = NSLock()
@@ -749,6 +833,7 @@ public final class ESCI2Session: NSObject {
     private var hardwareScanYDPI: Int = 300
     private var frontPlatenBG: PlatenBGLevel?
     private var backPlatenBG: PlatenBGLevel?
+    private var pendingDelegatePushEvents: [USBPushScanEvent] = []
     public var onButtonPressed: ((Int) -> Void)?
     public var onPageScanned: ((ScannedPage) -> Void)?
     /// When set, each scanned page's raw packet is emitted immediately (`<1ms`) for concurrent Mac ISP & Vision OCR
@@ -757,27 +842,27 @@ public final class ESCI2Session: NSObject {
 
     public init(target: ScannerConnectionTarget) throws {
         self.target = target
-        let folderURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ds785w-work-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
-        self.workFolderURL = folderURL
-        self.workFolderObj = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, folderURL.path as CFString) as NSString
         if !EpsonFrameworkLoader.shared.isAvailable {
+            self.workFolderURL = nil
+            self.workFolderObj = nil
             self.nativeSession = NativeESCI2Session(target: target)
+        } else {
+            let folderURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ds785w-work-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+            self.workFolderURL = folderURL
+            self.workFolderObj = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, folderURL.path as CFString) as NSString
         }
         super.init()
         self.delegateProxy.session = self
     }
 
     /// Initializes a session backed directly by a clean-room `NativeESCI2Session` transport (used by unit tests
-    /// and standalone environments without Epson frameworks).
+    /// and standalone environments without Epson frameworks). Creates zero temp directories on disk.
     public init(nativeTransportForTesting transport: ESCI2ByteTransport, target: ScannerConnectionTarget = .network(host: "127.0.0.1")) {
         self.target = target
-        let folderURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ds785w-work-native-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
-        self.workFolderURL = folderURL
-        self.workFolderObj = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, folderURL.path as CFString) as NSString
+        self.workFolderURL = nil
+        self.workFolderObj = nil
         self.nativeSession = NativeESCI2Session(testingTransport: transport, target: target)
         super.init()
         self.delegateProxy.session = self
@@ -800,8 +885,8 @@ public final class ESCI2Session: NSObject {
 
     deinit {
         close()
-        if !didScheduleFolderCleanup {
-            try? FileManager.default.removeItem(at: workFolderURL)
+        if !didScheduleFolderCleanup, let folderURL = workFolderURL {
+            try? FileManager.default.removeItem(at: folderURL)
         }
     }
 
@@ -937,7 +1022,7 @@ public final class ESCI2Session: NSObject {
         // with a 1.0s `NSRunLoop` tick. Keep `(scanner, iface, delegateProxy, workFolderObj)` alive for 1.5s.
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
             _ = retainedObjects
-            if shouldCleanFolder {
+            if shouldCleanFolder, let folderURL {
                 try? FileManager.default.removeItem(at: folderURL)
             }
         }
@@ -1035,6 +1120,49 @@ public final class ESCI2Session: NSObject {
             }
         }
         return result
+    }
+
+    public var cachedDocumentLoaded: Bool {
+        if let native = nativeSession { return native.cachedDocumentLoaded }
+        return readInt(forKey: ESCI2Key.documentLoaded) != 0
+    }
+
+    public var isVerifiedDS785WScanner: Bool {
+        if let native = nativeSession { return native.isVerifiedDS785WScanner }
+        let model = readString(forKey: ESCI2Key.productName, fallback: "").uppercased()
+        return model.contains("785") || model.contains("ES02C2")
+    }
+
+    public func setPanelToPushScanReady(_ ready: Bool) throws {
+        if let native = nativeSession {
+            try native.setPanelToPushScanReady(ready)
+            return
+        }
+        guard let scanner = scannerObj else { return }
+        _ = ObjCInvoke.int32WithBool(scanner, "setPanelToPushScanReady:", ready)
+    }
+
+    public func pollPushScanEvent(
+        interruptTimeoutMs: UInt32 = 120,
+        includeStatCheck: Bool = false
+    ) -> USBPushScanEvent {
+        if let native = nativeSession {
+            return native.pollPushScanEvent(
+                interruptTimeoutMs: interruptTimeoutMs,
+                includeStatCheck: includeStatCheck
+            )
+        }
+        pageLock.lock()
+        if !pendingDelegatePushEvents.isEmpty {
+            let next = pendingDelegatePushEvents.removeFirst()
+            pageLock.unlock()
+            return next
+        }
+        pageLock.unlock()
+        if includeStatCheck {
+            _ = pollDocumentLoaded()
+        }
+        return .none
     }
 
     public func pollDocumentLoaded() -> Bool {
@@ -1757,7 +1885,33 @@ public final class ESCI2Session: NSObject {
 
     @objc(scanner:didPressButton:)
     public func scanner(_ scanner: AnyObject, didPressButton button: Int) {
-        onButtonPressed?(button)
+        let resolved = button > 0 ? button : 1
+        pageLock.lock()
+        pendingDelegatePushEvents.append(.scanRequested(buttonID: resolved))
+        pageLock.unlock()
+        onButtonPressed?(resolved)
+    }
+
+    @objc(scannerDidRequestPushScanConnection:)
+    public func scannerDidRequestPushScanConnection(_ scanner: AnyObject) {
+        pageLock.lock()
+        pendingDelegatePushEvents.append(.scanRequested(buttonID: 1))
+        pageLock.unlock()
+        onButtonPressed?(1)
+    }
+
+    @objc(scannerDidNotifyStatusChange:)
+    public func scannerDidNotifyStatusChange(_ scanner: AnyObject) {
+        pageLock.lock()
+        pendingDelegatePushEvents.append(.statusChanged)
+        pageLock.unlock()
+    }
+
+    @objc(scannerDidRequestStop:)
+    public func scannerDidRequestStop(_ scanner: AnyObject) {
+        pageLock.lock()
+        pendingDelegatePushEvents.append(.stopRequested)
+        pageLock.unlock()
     }
 
     @objc(scannerWillBeginContinuousScanning:)
@@ -1780,120 +1934,6 @@ public final class ESCI2Session: NSObject {
             return min(maxVal, DS785WConstants.maxSensorOpticalDPI)
         }
         return fallback
-    }
-
-    /// High-quality SIMD Lanczos resampling (vImage `kvImageHighQualityResampling`) for 600 -> 1200 dpi output.
-    /// Preserves 8-bit 1-channel `DeviceGray` via `vImageScale_Planar8` (1/4 memory & 4x faster for grayscale/B&W).
-    public static func resampleLanczos(_ image: CGImage, scaleX: Double, scaleY: Double) -> CGImage {
-        guard abs(scaleX - 1.0) > 0.001 || abs(scaleY - 1.0) > 0.001 else { return image }
-        let dstW = max(1, Int((Double(image.width) * scaleX).rounded()))
-        let dstH = max(1, Int((Double(image.height) * scaleY).rounded()))
-
-        if image.colorSpace?.model == .monochrome {
-            var grayFormat = vImage_CGImageFormat(
-                bitsPerComponent: 8,
-                bitsPerPixel: 8,
-                colorSpace: Unmanaged.passRetained(CGColorSpaceCreateDeviceGray()),
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
-                version: 0,
-                decode: nil,
-                renderingIntent: .defaultIntent
-            )
-            defer { grayFormat.colorSpace.release() }
-
-            var srcBuf = vImage_Buffer()
-            guard vImageBuffer_InitWithCGImage(&srcBuf, &grayFormat, nil, image, vImage_Flags(kvImageNoFlags)) == kvImageNoError else {
-                return fallbackCGContextScale(image, width: dstW, height: dstH)
-            }
-            defer { free(srcBuf.data) }
-
-            var dstBuf = vImage_Buffer()
-            guard vImageBuffer_Init(&dstBuf, vImagePixelCount(dstH), vImagePixelCount(dstW), 8, vImage_Flags(kvImageNoFlags)) == kvImageNoError else {
-                return fallbackCGContextScale(image, width: dstW, height: dstH)
-            }
-
-            let err = vImageScale_Planar8(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageHighQualityResampling))
-            guard err == kvImageNoError else {
-                free(dstBuf.data)
-                return fallbackCGContextScale(image, width: dstW, height: dstH)
-            }
-            var createErr: vImage_Error = kvImageNoError
-            guard let scaled = vImageCreateCGImageFromBuffer(
-                &dstBuf,
-                &grayFormat,
-                nil,
-                nil,
-                vImage_Flags(kvImageNoAllocate),
-                &createErr
-            )?.takeRetainedValue() else {
-                free(dstBuf.data)
-                return fallbackCGContextScale(image, width: dstW, height: dstH)
-            }
-            return scaled
-        }
-
-        // Opaque XRGB (`noneSkipFirst`): scanned pages have no alpha, so JPEG/PDF writers skip alpha handling.
-        var format = vImage_CGImageFormat(
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            colorSpace: Unmanaged.passRetained(CGColorSpaceCreateDeviceRGB()),
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
-            version: 0,
-            decode: nil,
-            renderingIntent: .defaultIntent
-        )
-        defer { format.colorSpace.release() }
-
-        var srcBuf = vImage_Buffer()
-        guard vImageBuffer_InitWithCGImage(&srcBuf, &format, nil, image, vImage_Flags(kvImageNoFlags)) == kvImageNoError else {
-            return fallbackCGContextScale(image, width: dstW, height: dstH)
-        }
-        defer { free(srcBuf.data) }
-
-        var dstBuf = vImage_Buffer()
-        guard vImageBuffer_Init(&dstBuf, vImagePixelCount(dstH), vImagePixelCount(dstW), 32, vImage_Flags(kvImageNoFlags)) == kvImageNoError else {
-            return fallbackCGContextScale(image, width: dstW, height: dstH)
-        }
-
-        let err = vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageHighQualityResampling))
-        guard err == kvImageNoError else {
-            free(dstBuf.data)
-            return fallbackCGContextScale(image, width: dstW, height: dstH)
-        }
-        // `kvImageNoAllocate`: the CGImage adopts `dstBuf.data` (freed with `free()` when released) instead of
-        // copying it, avoiding a second ~400 MB buffer for a 1200 dpi page.
-        var createErr: vImage_Error = kvImageNoError
-        guard let scaled = vImageCreateCGImageFromBuffer(
-            &dstBuf,
-            &format,
-            nil,
-            nil,
-            vImage_Flags(kvImageNoAllocate),
-            &createErr
-        )?.takeRetainedValue() else {
-            // Ownership was not transferred on failure
-            free(dstBuf.data)
-            return fallbackCGContextScale(image, width: dstW, height: dstH)
-        }
-        return scaled
-    }
-
-    private static func fallbackCGContextScale(_ image: CGImage, width: Int, height: Int) -> CGImage {
-        let isGray = image.colorSpace?.model == .monochrome
-        guard let ctx = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: isGray ? width : 0,
-            space: isGray ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: isGray ? CGImageAlphaInfo.none.rawValue : CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return image
-        }
-        ctx.interpolationQuality = .high
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        return ctx.makeImage() ?? image
     }
 
     // MARK: - Helpers

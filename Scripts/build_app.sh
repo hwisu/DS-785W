@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 UNIVERSAL="${UNIVERSAL:-0}"
-VERSION="${VERSION:-1.2.1}"
+VERSION="${VERSION:-1.3.0}"
 BUILD_DIR="${BUILD_DIR:-/tmp/ds785w-release-build}"
 DIST_DIR="${ROOT_DIR}/Dist"
 APP_BUNDLE="${DIST_DIR}/DS-785W Studio.app"
@@ -115,6 +115,12 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<PLIST
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Wi-Fi 네트워크에 연결된 Epson DS-785W 스캐너를 탐색하고 제어하기 위해 로컬 네트워크 권한이 필요합니다.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_scanner._tcp</string>
+        <string>_uscan._tcp</string>
+        <string>_uscans._tcp</string>
+    </array>
     <key>NSAppleEventsUsageDescription</key>
     <string>USB 연결 시 백그라운드 스캐너 모니터의 포트 점유를 잠시 해제하고 스캔 후 복원하기 위해 사용합니다.</string>
 </dict>

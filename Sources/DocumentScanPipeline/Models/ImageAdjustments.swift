@@ -1,4 +1,5 @@
 import Foundation
+import ScannerDriverKit
 
 /// Epson Scan 2–style image options, applied by DS-785W Studio's own pipeline so that the in-app before/after
 /// previews are rendered by exactly the same code as the real scan.
@@ -303,42 +304,5 @@ public struct ImageAdjustments: Codable, Hashable, Sendable {
             x += offset
             return UInt8(max(0.0, min(255.0, (x * 255.0).rounded())))
         }
-    }
-}
-
-public extension ScanPreset {
-    /// Effective adjustments (stored value, or the mode's default for presets saved before options existed).
-    var resolvedAdjustments: ImageAdjustments {
-        postProcessing.adjustments ?? ImageAdjustments.defaults(for: scanParameters.pipelineMode)
-    }
-
-    /// Converts the user-facing options into the concrete scanner registers and pipeline settings used for a scan.
-    /// Presets without stored options are returned unchanged (identical to their previous behavior).
-    func resolvedForExecution() -> ScanPreset {
-        guard let adj = postProcessing.adjustments else { return self }
-        var p = self
-        let isMacISP = scanParameters.pipelineMode == .macDirectISP
-
-        p.postProcessing.macToneProfile = adj.macToneProfile
-        p.postProcessing.macUnsharpIntensity = adj.unsharpIntensity
-        p.postProcessing.bleedThroughSuppression = adj.backgroundRemoval != .off
-        p.postProcessing.bleedThroughStrength = adj.bleedThroughStrength
-        p.scanParameters.threshold = max(0, min(255, adj.bwThreshold))
-
-        // Skew: hardware straightens paper in the fast mode; content refinement runs on the Mac.
-        p.scanParameters.hardwareSkewCorrection = !isMacISP && adj.deskew != .off
-        p.postProcessing.enableSoftwareDeskew = isMacISP ? adj.deskew != .off : adj.deskew == .paperAndContent
-
-        // Edge fill width in pixels is resolved at the page's DPI by the pipeline; keep legacy px at 0.
-        p.postProcessing.edgeCleanupPx = isMacISP ? postProcessing.edgeCleanupPx : 0
-
-        // Channel dropout / enhancement needs color from the scanner, converted on the Mac.
-        if adj.hasChannelMix, scanParameters.colorMode == .grayscale8 || scanParameters.colorMode == .mono1 {
-            p.postProcessing.outputColorMode = scanParameters.colorMode
-            p.scanParameters.colorMode = .color24
-        } else {
-            p.postProcessing.outputColorMode = nil
-        }
-        return p
     }
 }

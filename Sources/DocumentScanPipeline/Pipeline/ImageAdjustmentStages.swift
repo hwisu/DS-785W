@@ -1,6 +1,7 @@
 import Accelerate
 import CoreGraphics
 import Foundation
+import ScannerDriverKit
 
 /// Finishing stages for `ImageAdjustments`. Shared by the scan pipeline and the before/after preview renderer
 /// so previews are pixel-for-pixel what a scan produces.

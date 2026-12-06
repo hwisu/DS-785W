@@ -24,13 +24,69 @@ public final class StudioViewModel: ObservableObject {
     @Published public var progress: ScanProgress?
     @Published public var lastOutputURL: URL?
 
+    /// Thread-safe, `nonisolated`-accessible lifecycle container so `deinit` on this `@MainActor`
+    /// view model can cancel tasks and remove notification observers cleanly under Swift 5.10 & Swift 6.
+    private final class ViewModelLifecycleBag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var previewTask: Task<Void, Never>?
+        private var discoveryTask: Task<Void, Never>?
+        private var appActiveObserver: NSObjectProtocol?
+
+        func replacePreviewTask(_ task: Task<Void, Never>) {
+            let old = lock.withLock { () -> Task<Void, Never>? in
+                let prev = previewTask
+                previewTask = task
+                return prev
+            }
+            old?.cancel()
+        }
+
+        func replaceDiscoveryTask(_ task: Task<Void, Never>) {
+            let old = lock.withLock { () -> Task<Void, Never>? in
+                let prev = discoveryTask
+                discoveryTask = task
+                return prev
+            }
+            old?.cancel()
+        }
+
+        func setAppActiveObserver(_ token: NSObjectProtocol) {
+            let old = lock.withLock { () -> NSObjectProtocol? in
+                let prev = appActiveObserver
+                appActiveObserver = token
+                return prev
+            }
+            if let old {
+                NotificationCenter.default.removeObserver(old)
+            }
+        }
+
+        func cancelAll() {
+            let (pTask, dTask, obs) = lock.withLock {
+                () -> (Task<Void, Never>?, Task<Void, Never>?, NSObjectProtocol?) in
+                let p = previewTask
+                let d = discoveryTask
+                let o = appActiveObserver
+                previewTask = nil
+                discoveryTask = nil
+                appActiveObserver = nil
+                return (p, d, o)
+            }
+            pTask?.cancel()
+            dTask?.cancel()
+            if let obs {
+                NotificationCenter.default.removeObserver(obs)
+            }
+        }
+    }
+
     // Image option previews (built-in sample rendered by the real pipeline stages)
     @Published public var previewBefore: CGImage?
     @Published public var previewAfter: CGImage?
     @Published public var previewMetrics: OptionPreviewMetrics?
     @Published public var previewFocus: PreviewFocusRegion = .fullPage
     @Published public var showPreviewSheet: Bool = false
-    private var previewTask: Task<Void, Never>?
+    private let lifecycleBag = ViewModelLifecycleBag()
     @Published public var logs: [String] = []
 
     @Published public var showDeviceSheet: Bool = false
@@ -51,13 +107,22 @@ public final class StudioViewModel: ObservableObject {
 
     // Advanced Register Access
     @Published public var customRegisterKey: String = ESCI2Key.jpegQuality
+    public static let menuBarAppStorageKey = "DS785WShowMenuBarExtra"
+
     @Published public var customRegisterValueInput: String = "96"
     @Published public var inspectedRegisterSummary: String = ""
+    @Published public var isLaunchAgentInstalled: Bool = false
 
     private let controller = DS785WController.shared
 
     public init() {
-        let loaded = ScanPresetStore.shared.load()
+        var loaded = ScanPresetStore.shared.load()
+        // If a previous session left connectionMode pinned to `.usb` but USB is now unplugged,
+        // automatically switch back to `.auto` so Wi-Fi discovery and Push Scan work immediately.
+        if loaded.resolvedConnectionMode == .usb && HybridDiscovery.discoverUSB().isEmpty {
+            loaded.resolvedConnectionMode = .auto
+            ScanPresetStore.shared.save(loaded)
+        }
         let initialPreset = loaded.presets.first(where: { $0.id == loaded.defaultPresetID })
             ?? loaded.presets.first
             ?? ScanPreset.builtInDefaults[0]
@@ -65,6 +130,12 @@ public final class StudioViewModel: ObservableObject {
         self.config = loaded
         self.selectedPresetID = initialPreset.id
         self.workingPreset = initialPreset
+        self.isLaunchAgentInstalled = LaunchAgentManager.isInstalled()
+        if UserDefaults.standard.object(forKey: Self.menuBarAppStorageKey) == nil {
+            UserDefaults.standard.set(loaded.showMenuBarExtra, forKey: Self.menuBarAppStorageKey)
+        }
+        AppKitHostBridge.shared.install(into: controller, hideDockWhenClosed: loaded.hideDockIconWhenClosed)
+        controller.setActiveWorkingPreset(initialPreset)
         self.lastOutputURL = loaded.recentHistory
             .map { URL(fileURLWithPath: $0.outputPath) }
             .first(where: { FileManager.default.fileExists(atPath: $0.path) })
@@ -92,16 +163,16 @@ public final class StudioViewModel: ObservableObject {
         }
         controller.onPushButtonTriggered = { [weak self] btn, preset in
             Task { @MainActor in
-                self?.appendLog("본체 버튼 #\(btn) -> \(preset.name)")
+                self?.isScanning = true
+                self?.statusLine = "본체 Push Scan(#\(btn)) -> \(preset.name)"
+                self?.appendLog("본체 요청 #\(btn) -> \(preset.name)")
             }
         }
 
-        if loaded.autoScanWhenPaperLoaded || !loaded.preferredScannerIP.isEmpty {
-            syncWatcherState()
-        }
+        syncWatcherState()
         refreshPreview()
 
-        NotificationCenter.default.addObserver(
+        let observerToken = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
@@ -110,6 +181,11 @@ public final class StudioViewModel: ObservableObject {
                 self?.prewarmActiveScannerIfReady()
             }
         }
+        lifecycleBag.setAppActiveObserver(observerToken)
+    }
+
+    deinit {
+        lifecycleBag.cancelAll()
     }
 
     // MARK: - Profile Selection, Dirty Tracking & Save / Save As / Revert
@@ -129,6 +205,7 @@ public final class StudioViewModel: ObservableObject {
         selectedPresetID = id
         workingPreset = target
         config.defaultPresetID = id
+        controller.setActiveWorkingPreset(target)
         saveConfig()
         statusLine = "모드 선택됨: \(target.name)"
         refreshPreview()
@@ -204,9 +281,8 @@ public final class StudioViewModel: ObservableObject {
         let adj = adjustments
         let mode = outputColorMode
         let pipeline = workingPreset.scanParameters.pipelineMode
-        previewTask?.cancel()
-        previewTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 60_000_000)
+        let task = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
             guard !Task.isCancelled else { return }
             let (before, after, metrics) = await Task.detached(priority: .userInitiated) {
                 let beforeImg = OptionPreviewRenderer.renderOriginal(colorMode: mode)
@@ -225,6 +301,7 @@ public final class StudioViewModel: ObservableObject {
             self?.previewAfter = after
             self?.previewMetrics = metrics
         }
+        lifecycleBag.replacePreviewTask(task)
     }
 
     /// Renders the sample once per candidate value of an option (all other options unchanged) for side-by-side comparison.
@@ -248,11 +325,73 @@ public final class StudioViewModel: ObservableObject {
     }
 
     public func persistWorkingPresetSilently() {
-        workingPreset.outputRule.format = .searchablePDF
         if let idx = config.presets.firstIndex(where: { $0.id == selectedPresetID }) {
             config.presets[idx] = workingPreset
         }
+        config.defaultPresetID = selectedPresetID
+        controller.setActiveWorkingPreset(workingPreset)
         saveConfig()
+    }
+
+    public func setOutputFormat(_ format: OutputFileFormat) {
+        guard workingPreset.outputRule.format != format else { return }
+        workingPreset.outputRule.format = format
+        for idx in config.presets.indices {
+            config.presets[idx].outputRule.format = format
+        }
+        persistWorkingPresetSilently()
+    }
+
+    public func setMenuBarExtraEnabled(_ enabled: Bool) {
+        guard config.showMenuBarExtra != enabled else { return }
+        config.showMenuBarExtra = enabled
+        if UserDefaults.standard.bool(forKey: Self.menuBarAppStorageKey) != enabled {
+            UserDefaults.standard.set(enabled, forKey: Self.menuBarAppStorageKey)
+        }
+        if !enabled && config.hideDockIconWhenClosed {
+            config.hideDockIconWhenClosed = false
+            AppKitHostBridge.shared.updateHideDockWhenClosed(false)
+        }
+        saveConfig()
+    }
+
+    public func setHideDockIconWhenClosed(_ hide: Bool) {
+        guard config.hideDockIconWhenClosed != hide else { return }
+        if hide && !config.showMenuBarExtra {
+            config.showMenuBarExtra = true
+            UserDefaults.standard.set(true, forKey: Self.menuBarAppStorageKey)
+        }
+        config.hideDockIconWhenClosed = hide
+        AppKitHostBridge.shared.updateHideDockWhenClosed(hide)
+        saveConfig()
+    }
+
+    public func setLaunchAgentEnabled(_ enabled: Bool) {
+        do {
+            if enabled {
+                let bundledCLI = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/ds785w").path
+                let execPath = FileManager.default.isExecutableFile(atPath: bundledCLI)
+                    ? bundledCLI
+                    : "/opt/homebrew/bin/ds785w"
+                _ = try LaunchAgentManager.install(executablePath: execPath, arguments: ["watch", "--auto-scan"])
+                isLaunchAgentInstalled = true
+                statusLine = "로그인 시 백그라운드 자동 시작 등록됨"
+                appendLog("LaunchAgent 설치 완료: \(LaunchAgentManager.plistURL().path)")
+            } else {
+                try LaunchAgentManager.uninstall()
+                isLaunchAgentInstalled = false
+                statusLine = "백그라운드 자동 시작 해제됨"
+                appendLog("LaunchAgent 제거 완료")
+            }
+        } catch {
+            isLaunchAgentInstalled = LaunchAgentManager.isInstalled()
+            statusLine = "백그라운드 자동 시작 설정 실패: \(error.localizedDescription)"
+            appendLog(statusLine)
+        }
+    }
+
+    public func openStudioMainWindow() {
+        AppKitHostBridge.shared.activateAndShowMainWindow()
     }
 
     public func saveCurrentProfile() {
@@ -268,7 +407,7 @@ public final class StudioViewModel: ObservableObject {
     public func confirmSaveAsNewProfile() {
         let trimmed = draftProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let newID = "profile-\(Int(Date().timeIntervalSince1970))-\(Int.random(in: 100...999))"
+        let newID = "profile-\(UUID().uuidString.prefix(8).lowercased())"
         var newPreset = workingPreset
         newPreset.id = newID
         newPreset.name = trimmed
@@ -276,6 +415,8 @@ public final class StudioViewModel: ObservableObject {
         config.presets.append(newPreset)
         selectedPresetID = newID
         workingPreset = newPreset
+        config.defaultPresetID = newID
+        controller.setActiveWorkingPreset(newPreset)
         saveConfig()
         showSaveAsSheet = false
         statusLine = "새 프로필 저장됨: \(trimmed)"
@@ -297,6 +438,8 @@ public final class StudioViewModel: ObservableObject {
     public func revertWorkingChanges() {
         guard let saved = savedSelectedPreset else { return }
         workingPreset = saved
+        controller.setActiveWorkingPreset(saved)
+        persistWorkingPresetSilently()
         statusLine = "변경사항 되돌림"
         refreshPreview()
     }
@@ -310,6 +453,8 @@ public final class StudioViewModel: ObservableObject {
             let next = config.presets[max(0, idx - 1)]
             selectedPresetID = next.id
             workingPreset = next
+            config.defaultPresetID = next.id
+            controller.setActiveWorkingPreset(next)
         }
         saveConfig()
         statusLine = "'\(removedName)' 삭제됨"
@@ -321,6 +466,7 @@ public final class StudioViewModel: ObservableObject {
         selectedPresetID = first.id
         workingPreset = first
         config.defaultPresetID = first.id
+        controller.setActiveWorkingPreset(first)
         saveConfig()
         statusLine = "기본 프로필 복원됨"
         refreshPreview()
@@ -354,6 +500,8 @@ public final class StudioViewModel: ObservableObject {
         config.presets = imported
         selectedPresetID = imported[0].id
         workingPreset = imported[0]
+        config.defaultPresetID = imported[0].id
+        controller.setActiveWorkingPreset(imported[0])
         saveConfig()
         statusLine = "프로필 \(imported.count)개 가져옴"
     }
@@ -363,17 +511,18 @@ public final class StudioViewModel: ObservableObject {
         syncWatcherState()
     }
 
+    public var pushScanDestinationName: String {
+        NativePushScanListener.defaultClientName()
+    }
+
     public func syncWatcherState() {
         let cleanIP = HybridDiscovery.sanitizeHost(config.preferredScannerIP)
-        if config.autoScanWhenPaperLoaded || (config.resolvedConnectionMode != .usb && !cleanIP.isEmpty) {
-            controller.startPaperLoadedWatcher(
-                hostOverride: cleanIP.isEmpty ? nil : cleanIP,
-                intervalSeconds: config.paperWatchIntervalSeconds,
-                autoTriggerScan: config.autoScanWhenPaperLoaded
-            )
-        } else {
-            controller.stopPaperLoadedWatcher()
-        }
+        controller.syncBackgroundServices(
+            hostOverride: cleanIP.isEmpty ? nil : cleanIP,
+            paperIntervalSeconds: config.paperWatchIntervalSeconds,
+            autoTriggerPaperScan: config.autoScanWhenPaperLoaded,
+            enablePushScan: config.listenPushScanButtons
+        )
     }
 
     public func setConnectionMode(_ mode: ScannerConnectionMode) {
@@ -389,12 +538,13 @@ public final class StudioViewModel: ObservableObject {
     public func selectDiscoveredTarget(_ target: ScannerConnectionTarget) {
         switch target {
         case .usb:
-            config.resolvedConnectionMode = .usb
-            config.preferredConnection = .auto
+            // Prefer USB when plugged in, while keeping `.auto` so unplugging USB falls back to Wi-Fi cleanly.
+            config.resolvedConnectionMode = .auto
+            config.preferredConnection = target
         case let .network(host, _, _, _):
-            config.resolvedConnectionMode = .wifi
+            config.resolvedConnectionMode = .auto
             config.preferredScannerIP = host
-            config.preferredConnection = .auto
+            config.preferredConnection = target
         default:
             config.resolvedConnectionMode = .auto
             config.preferredConnection = .auto
@@ -517,8 +667,9 @@ public final class StudioViewModel: ObservableObject {
         statusLine = "스캐너 검색 중…"
         let ip = HybridDiscovery.sanitizeHost(config.preferredScannerIP)
         let mode = config.resolvedConnectionMode
-        Task {
+        let task = Task { [weak self] in
             let found = await HybridDiscovery.discoverAll(timeoutSeconds: 1.8, knownHost: ip.isEmpty ? nil : ip)
+            guard !Task.isCancelled, let self else { return }
             self.discoveredTargets = found
             self.updateConnectionSummary()
 
@@ -547,6 +698,7 @@ public final class StudioViewModel: ObservableObject {
                 }
             }
         }
+        lifecycleBag.replaceDiscoveryTask(task)
     }
 
     public static let supportedPowerOffMinutes: [Int] = [0, 30, 60, 120, 240, 480, 720]
@@ -557,9 +709,11 @@ public final class StudioViewModel: ObservableObject {
 
     public func refreshHardwareHealth() {
         statusLine = "기기 정보 읽는 중…"
-        Task {
+        let overrideTarget = explicitTargetOverride()
+        Task { [weak self] in
+            guard let self else { return }
             do {
-                let (target, snap) = try await controller.fetchHealthSnapshot(target: explicitTargetOverride())
+                let (target, snap) = try await self.controller.fetchHealthSnapshot(target: overrideTarget)
                 self.healthSnapshot = snap
                 self.connectionSummary = target.displayName
                 self.isPaperLoaded = snap.documentLoaded
@@ -581,11 +735,16 @@ public final class StudioViewModel: ObservableObject {
 
     public func runScan(preset: ScanPreset? = nil) {
         guard !isScanning else { return }
-        if preset == nil {
+        if let explicit = preset {
+            selectedPresetID = explicit.id
+            workingPreset = explicit
+            config.defaultPresetID = explicit.id
+            saveConfig()
+        } else {
             persistWorkingPresetSilently()
         }
-        var targetPreset = preset ?? workingPreset
-        targetPreset.outputRule.format = .searchablePDF
+        let targetPreset = preset ?? workingPreset
+        controller.setActiveWorkingPreset(targetPreset)
         isScanning = true
         statusLine = "스캔 준비 중…"
         appendLog("스캔 시작: \(targetPreset.name) (\(targetPreset.scanParameters.dpi) dpi)")
@@ -686,9 +845,20 @@ public final class StudioViewModel: ObservableObject {
 
     private func applyProgress(_ snapshot: ScanProgress) {
         progress = snapshot
-        if snapshot.phase == .done, let path = snapshot.outputPath {
-            lastOutputURL = URL(fileURLWithPath: path)
-            config.recentHistory = ScanPresetStore.shared.load().recentHistory
+        switch snapshot.phase {
+        case .connecting, .feeding, .finishing, .writing:
+            isScanning = true
+        case .done:
+            isScanning = false
+            if let path = snapshot.outputPath {
+                lastOutputURL = URL(fileURLWithPath: path)
+                config.recentHistory = ScanPresetStore.shared.load().recentHistory
+            }
+            if snapshot.processedSides > 0 {
+                statusLine = "완료 (\(snapshot.processedSides)페이지)"
+            }
+        case .failed:
+            isScanning = false
         }
     }
 
@@ -707,43 +877,48 @@ public final class StudioViewModel: ObservableObject {
 
     public func applyDeviceSettings() {
         let overrideTarget = explicitTargetOverride()
+        let clampedTopFront = max(-30, min(30, topFront))
+        let clampedTopBack = max(-30, min(30, topBack))
         let clampedSleep = max(1, min(120, sleepMinutes))
         let snappedPowerOff = Self.snapPowerOffMinutes(powerOffMinutes)
         let clampedDrive = max(-40, min(40, driveFront))
+        let clampedGlass = max(0, min(2, glassSensitivity))
         sleepMinutes = clampedSleep
         powerOffMinutes = snappedPowerOff
         driveFront = clampedDrive
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
-                try await controller.applyMechanicalOffsets(
-                    topFront: max(-30, min(30, topFront)),
-                    topBack: max(-30, min(30, topBack)),
+                try await self.controller.applyMechanicalOffsets(
+                    topFront: clampedTopFront,
+                    topBack: clampedTopBack,
                     driveFront: clampedDrive,
                     driveBack: 0,
                     target: overrideTarget
                 )
-                try await controller.applyPowerSettings(
+                try await self.controller.applyPowerSettings(
                     sleepMinutes: clampedSleep,
                     powerOffMinutes: snappedPowerOff,
                     directPowerOn: false,
-                    glassSensitivity: max(0, min(2, glassSensitivity)),
+                    glassSensitivity: clampedGlass,
                     target: overrideTarget
                 )
-                statusLine = "기기 설정 저장됨"
+                self.statusLine = "기기 설정 저장됨"
             } catch {
-                statusLine = error.localizedDescription
+                self.statusLine = error.localizedDescription
             }
         }
     }
 
     public func triggerMaintenance(clean: Bool, calibrate: Bool) {
         let overrideTarget = explicitTargetOverride()
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
-                try await controller.performMaintenance(cleaning: clean, calibration: calibrate, target: overrideTarget)
-                statusLine = clean ? "클리닝 완료" : "캘리브레이션 완료"
+                try await self.controller.performMaintenance(cleaning: clean, calibration: calibrate, target: overrideTarget)
+                self.statusLine = clean ? "클리닝 완료" : "캘리브레이션 완료"
             } catch {
-                statusLine = error.localizedDescription
+                self.statusLine = error.localizedDescription
             }
         }
     }
@@ -751,21 +926,22 @@ public final class StudioViewModel: ObservableObject {
     /// Loads the full ESC/I-2 register key list on first use of the register tab (works with or without Epson frameworks).
     public func loadRegisterKeysIfNeeded() {
         guard allESCI2Keys.isEmpty else { return }
-        Task.detached(priority: .userInitiated) {
-            let keys: [String] = {
-                if EpsonFrameworkLoader.shared.isAvailable,
-                   let fwKeys = try? EpsonFrameworkLoader.shared.availableCapabilitiesOffline().allKeys,
-                   !fwKeys.isEmpty {
-                    return fwKeys
-                }
-                return NativeESCI2Session.supportedRegisterKeys
-            }()
-            let sorted = ESCI2RegisterGuide.sortedKeys(keys)
-            await MainActor.run {
-                self.allESCI2Keys = sorted
-                if !sorted.contains(self.customRegisterKey), let first = sorted.first {
-                    self.customRegisterKey = first
-                }
+        Task { [weak self] in
+            let sorted = await Task.detached(priority: .userInitiated) { () -> [String] in
+                let keys: [String] = {
+                    if EpsonFrameworkLoader.shared.isAvailable,
+                       let fwKeys = try? EpsonFrameworkLoader.shared.availableCapabilitiesOffline().allKeys,
+                       !fwKeys.isEmpty {
+                        return fwKeys
+                    }
+                    return NativeESCI2Session.supportedRegisterKeys
+                }()
+                return ESCI2RegisterGuide.sortedKeys(keys)
+            }.value
+            guard let self else { return }
+            self.allESCI2Keys = sorted
+            if !sorted.contains(self.customRegisterKey), let first = sorted.first {
+                self.customRegisterKey = first
             }
         }
     }
@@ -773,15 +949,16 @@ public final class StudioViewModel: ObservableObject {
     public func inspectRegister() {
         let key = customRegisterKey
         let overrideTarget = explicitTargetOverride()
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
-                let res = try await controller.readRegister(key: key, target: overrideTarget)
-                inspectedRegisterSummary = "현재: \(ESCI2RegisterGuide.describe(value: res.value, forKey: key))\n기기 기본: \(ESCI2RegisterGuide.describe(value: res.defaultValue, forKey: key))\n허용 범위: \(ESCI2RegisterGuide.describe(value: res.available, forKey: key))"
+                let res = try await self.controller.readRegister(key: key, target: overrideTarget)
+                self.inspectedRegisterSummary = "현재: \(ESCI2RegisterGuide.describe(value: res.value, forKey: key))\n기기 기본: \(ESCI2RegisterGuide.describe(value: res.defaultValue, forKey: key))\n허용 범위: \(ESCI2RegisterGuide.describe(value: res.available, forKey: key))"
                 if let num = res.value as? NSNumber {
-                    customRegisterValueInput = "\(num.intValue)"
+                    self.customRegisterValueInput = "\(num.intValue)"
                 }
             } catch {
-                inspectedRegisterSummary = error.localizedDescription
+                self.inspectedRegisterSummary = error.localizedDescription
             }
         }
     }
@@ -801,12 +978,13 @@ public final class StudioViewModel: ObservableObject {
             return
         }
         let overrideTarget = explicitTargetOverride()
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
-                try await controller.writeRegister(key: key, intValue: intVal, maintenance: true, target: overrideTarget)
-                inspectedRegisterSummary = "기기에 저장됨: \(key) = \(intVal)"
+                try await self.controller.writeRegister(key: key, intValue: intVal, maintenance: true, target: overrideTarget)
+                self.inspectedRegisterSummary = "기기에 저장됨: \(key) = \(intVal)"
             } catch {
-                inspectedRegisterSummary = error.localizedDescription
+                self.inspectedRegisterSummary = error.localizedDescription
             }
         }
     }

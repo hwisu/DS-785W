@@ -43,6 +43,18 @@ int ds785w_usb_read(
     uint32_t timeout_ms
 );
 
+int ds785w_usb_has_interrupt_pipe(ds785w_usb_handle_t *handle);
+
+/// Performs an interrupt IN read on the USB interrupt endpoint using IOKit async runloop.
+/// Returns 0 when an interrupt packet was received (*inout_len updated),
+/// 1 on clean timeout (*inout_len set to 0), or a negative/IOReturn error code on failure.
+int ds785w_usb_read_interrupt(
+    ds785w_usb_handle_t *handle,
+    void *buf,
+    uint32_t *inout_len,
+    uint32_t timeout_ms
+);
+
 void ds785w_usb_close(ds785w_usb_handle_t *handle);
 
 #ifdef __cplusplus

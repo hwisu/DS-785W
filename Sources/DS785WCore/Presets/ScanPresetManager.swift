@@ -1,120 +1,6 @@
+import DocumentScanPipeline
 import Foundation
-
-public enum OutputFileFormat: String, Codable, CaseIterable, Sendable {
-    case searchablePDF = "pdf"
-    case losslessPNGFolder = "png"
-    case jpegFolder = "jpg"
-    case multiPageTIFF = "tiff"
-
-    public var displayName: String {
-        switch self {
-        case .searchablePDF: return "검색 가능 PDF (Vision 투명 텍스트 레이어)"
-        case .losslessPNGFolder: return "무손실 PNG 개별 이미지"
-        case .jpegFolder: return "고화질 JPEG 개별 이미지"
-        case .multiPageTIFF: return "다중 페이지 무손실 TIFF"
-        }
-    }
-}
-
-public struct PostProcessingOptions: Codable, Hashable, Sendable {
-    public var macToneProfile: MacToneProfile
-    public var macUnsharpIntensity: Double // 0.0 ... 1.0 (default 0.40)
-    public var enableSoftwareDeskew: Bool
-    public var bleedThroughSuppression: Bool
-    public var bleedThroughStrength: Double // 0.0 ... 1.0
-    public var edgeCleanupPx: Int
-    public var skipBlankPagesSoftware: Bool
-    public var blankPageStdDevThreshold: Double // e.g., 0.010
-    public var enableVisionOCR: Bool
-    public var ocrLanguages: [String]
-    public var pdfJPEGCompressionQuality: Double // 0.93 default, 1.0 lossless
-    /// Epson Scan 2-style image options (nil for presets saved before options existed -> mode defaults).
-    public var adjustments: ImageAdjustments?
-    /// Final color mode when it differs from the capture mode (e.g. color capture -> gray output for dropout).
-    public var outputColorMode: ScanColorMode?
-
-    public init(
-        macToneProfile: MacToneProfile = .documentBalanced,
-        macUnsharpIntensity: Double = 0.40,
-        enableSoftwareDeskew: Bool = true,
-        bleedThroughSuppression: Bool = false,
-        bleedThroughStrength: Double = 0.35,
-        edgeCleanupPx: Int = 6,
-        skipBlankPagesSoftware: Bool = true,
-        blankPageStdDevThreshold: Double = 0.010,
-        enableVisionOCR: Bool = true,
-        ocrLanguages: [String] = ["ko-KR", "en-US"],
-        pdfJPEGCompressionQuality: Double = 0.93,
-        adjustments: ImageAdjustments? = nil,
-        outputColorMode: ScanColorMode? = nil
-    ) {
-        self.macToneProfile = macToneProfile
-        self.macUnsharpIntensity = macUnsharpIntensity
-        self.enableSoftwareDeskew = enableSoftwareDeskew
-        self.bleedThroughSuppression = bleedThroughSuppression
-        self.bleedThroughStrength = bleedThroughStrength
-        self.edgeCleanupPx = edgeCleanupPx
-        self.skipBlankPagesSoftware = skipBlankPagesSoftware
-        self.blankPageStdDevThreshold = blankPageStdDevThreshold
-        self.enableVisionOCR = enableVisionOCR
-        self.ocrLanguages = ocrLanguages
-        self.pdfJPEGCompressionQuality = pdfJPEGCompressionQuality
-        self.adjustments = adjustments
-        self.outputColorMode = outputColorMode
-    }
-}
-
-public struct OutputRoutingRule: Codable, Hashable, Sendable {
-    public var outputDirectory: String
-    public var filenameTemplate: String // Tokens: {date}, {time}, {preset}, {ocr_title}, {pages}
-    public var format: OutputFileFormat
-    public var openInFinderAfterSave: Bool
-    /// Optional explicit output file path (e.g. CLI `-o ~/Desktop/report.pdf`). Omitted from JSON when `nil`.
-    public var explicitOutputFilePath: String?
-
-    public init(
-        outputDirectory: String = "~/Documents/Scans",
-        filenameTemplate: String = "{date}_{time}_{ocr_title}",
-        format: OutputFileFormat = .searchablePDF,
-        openInFinderAfterSave: Bool = true,
-        explicitOutputFilePath: String? = nil
-    ) {
-        self.outputDirectory = outputDirectory
-        self.filenameTemplate = filenameTemplate
-        self.format = format
-        self.openInFinderAfterSave = openInFinderAfterSave
-        self.explicitOutputFilePath = explicitOutputFilePath
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case outputDirectory, filenameTemplate, format, openInFinderAfterSave, explicitOutputFilePath
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        outputDirectory = try c.decodeIfPresent(String.self, forKey: .outputDirectory) ?? "~/Documents/Scans"
-        filenameTemplate = try c.decodeIfPresent(String.self, forKey: .filenameTemplate) ?? "{date}_{time}_{ocr_title}"
-        format = try c.decodeIfPresent(OutputFileFormat.self, forKey: .format) ?? .searchablePDF
-        openInFinderAfterSave = try c.decodeIfPresent(Bool.self, forKey: .openInFinderAfterSave) ?? true
-        explicitOutputFilePath = try c.decodeIfPresent(String.self, forKey: .explicitOutputFilePath)
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(outputDirectory, forKey: .outputDirectory)
-        try c.encode(filenameTemplate, forKey: .filenameTemplate)
-        try c.encode(format, forKey: .format)
-        try c.encode(openInFinderAfterSave, forKey: .openInFinderAfterSave)
-        if let explicitOutputFilePath, !explicitOutputFilePath.isEmpty {
-            try c.encode(explicitOutputFilePath, forKey: .explicitOutputFilePath)
-        }
-    }
-
-    public var resolvedDirectoryURL: URL {
-        let expanded = (outputDirectory as NSString).expandingTildeInPath
-        return URL(fileURLWithPath: expanded, isDirectory: true)
-    }
-}
+import ScannerDriverKit
 
 public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
     public var id: String
@@ -152,7 +38,7 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
             name: "300 dpi 고속",
             symbolName: "bolt.fill",
             summary: "일상 문서 권장 · 고속 스캔 · 색상 자동 분리 · 한/영 검색 PDF",
-            assignedButtonID: 1,
+            assignedButtonID: nil,
             scanParameters: ScanParameters(
                 pipelineMode: .scannerHardware,
                 dpi: 300,
@@ -189,7 +75,7 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
             name: "600 dpi 고급",
             symbolName: "sparkles",
             summary: "책·중요 문서 권장 · 순백 배경·글자 보정 · 색상 자동 분리 · 600dpi 검색 PDF",
-            assignedButtonID: 2,
+            assignedButtonID: nil,
             scanParameters: ScanParameters(
                 pipelineMode: .macDirectISP,
                 dpi: 600,
@@ -223,6 +109,60 @@ public struct ScanPreset: Identifiable, Codable, Hashable, Sendable {
     ]
 }
 
+public extension ScanPreset {
+    /// Effective adjustments (stored value, or the mode's default for presets saved before options existed).
+    var resolvedAdjustments: ImageAdjustments {
+        postProcessing.adjustments ?? ImageAdjustments.defaults(for: scanParameters.pipelineMode)
+    }
+
+    /// Strict driver-layer capture specification extracted from this preset.
+    var captureSpec: HardwareCaptureSpec {
+        HardwareCaptureSpec(from: resolvedForExecution().scanParameters)
+    }
+
+    /// Strict pipeline-layer document processing & export specification extracted from this preset.
+    var processingSpec: DocumentProcessingSpec {
+        let resolved = resolvedForExecution()
+        return DocumentProcessingSpec(
+            targetDPI: resolved.scanParameters.dpi,
+            pipelineMode: resolved.scanParameters.pipelineMode,
+            outputColorMode: resolved.postProcessing.outputColorMode ?? resolved.scanParameters.colorMode,
+            postProcessing: resolved.postProcessing,
+            routing: resolved.outputRule
+        )
+    }
+
+    /// Converts the user-facing options into the concrete scanner registers and pipeline settings used for a scan.
+    /// Presets without stored options are returned unchanged (identical to their previous behavior).
+    func resolvedForExecution() -> ScanPreset {
+        guard let adj = postProcessing.adjustments else { return self }
+        var p = self
+        let isMacISP = scanParameters.pipelineMode == .macDirectISP
+
+        p.postProcessing.macToneProfile = adj.macToneProfile
+        p.postProcessing.macUnsharpIntensity = adj.unsharpIntensity
+        p.postProcessing.bleedThroughSuppression = adj.backgroundRemoval != .off
+        p.postProcessing.bleedThroughStrength = adj.bleedThroughStrength
+        p.scanParameters.threshold = max(0, min(255, adj.bwThreshold))
+
+        // Skew: hardware straightens paper in the fast mode; content refinement runs on the Mac.
+        p.scanParameters.hardwareSkewCorrection = !isMacISP && adj.deskew != .off
+        p.postProcessing.enableSoftwareDeskew = isMacISP ? adj.deskew != .off : adj.deskew == .paperAndContent
+
+        // Edge fill width in pixels is resolved at the page's DPI by the pipeline; keep legacy px at 0.
+        p.postProcessing.edgeCleanupPx = isMacISP ? postProcessing.edgeCleanupPx : 0
+
+        // Channel dropout / enhancement needs color from the scanner, converted on the Mac.
+        if adj.hasChannelMix, scanParameters.colorMode == .grayscale8 || scanParameters.colorMode == .mono1 {
+            p.postProcessing.outputColorMode = scanParameters.colorMode
+            p.scanParameters.colorMode = .color24
+        } else {
+            p.postProcessing.outputColorMode = nil
+        }
+        return p
+    }
+}
+
 public struct ScanHistoryEntry: Identifiable, Codable, Sendable {
     public var id: UUID
     public var timestamp: Date
@@ -249,7 +189,7 @@ public struct ScanHistoryEntry: Identifiable, Codable, Sendable {
 }
 
 public struct DS785WAppConfig: Codable, Sendable {
-    public static let currentSchemaVersion = 10
+    public static let currentSchemaVersion = 11
 
     public var schemaVersion: Int?
     public var connectionMode: ScannerConnectionMode?
@@ -259,12 +199,37 @@ public struct DS785WAppConfig: Codable, Sendable {
     public var autoScanWhenPaperLoaded: Bool
     public var paperWatchIntervalSeconds: Double
     public var listenPushScanButtons: Bool
+    public var showMenuBarExtra: Bool
+    public var hideDockIconWhenClosed: Bool
     public var presets: [ScanPreset]
     public var recentHistory: [ScanHistoryEntry]
 
     public var resolvedConnectionMode: ScannerConnectionMode {
         get { connectionMode ?? .auto }
         set { connectionMode = newValue }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, connectionMode, preferredScannerIP, preferredConnection
+        case defaultPresetID, autoScanWhenPaperLoaded, paperWatchIntervalSeconds
+        case listenPushScanButtons, showMenuBarExtra, hideDockIconWhenClosed
+        case presets, recentHistory
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion)
+        connectionMode = try c.decodeIfPresent(ScannerConnectionMode.self, forKey: .connectionMode)
+        preferredScannerIP = try c.decodeIfPresent(String.self, forKey: .preferredScannerIP) ?? ""
+        preferredConnection = try c.decodeIfPresent(ScannerConnectionTarget.self, forKey: .preferredConnection) ?? .auto
+        defaultPresetID = try c.decodeIfPresent(String.self, forKey: .defaultPresetID) ?? "fast-300"
+        autoScanWhenPaperLoaded = try c.decodeIfPresent(Bool.self, forKey: .autoScanWhenPaperLoaded) ?? false
+        paperWatchIntervalSeconds = try c.decodeIfPresent(Double.self, forKey: .paperWatchIntervalSeconds) ?? 2.5
+        listenPushScanButtons = try c.decodeIfPresent(Bool.self, forKey: .listenPushScanButtons) ?? true
+        showMenuBarExtra = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarExtra) ?? true
+        hideDockIconWhenClosed = try c.decodeIfPresent(Bool.self, forKey: .hideDockIconWhenClosed) ?? false
+        presets = try c.decodeIfPresent([ScanPreset].self, forKey: .presets) ?? ScanPreset.builtInDefaults
+        recentHistory = try c.decodeIfPresent([ScanHistoryEntry].self, forKey: .recentHistory) ?? []
     }
 
     public init(
@@ -276,6 +241,8 @@ public struct DS785WAppConfig: Codable, Sendable {
         autoScanWhenPaperLoaded: Bool = false,
         paperWatchIntervalSeconds: Double = 2.5,
         listenPushScanButtons: Bool = true,
+        showMenuBarExtra: Bool = true,
+        hideDockIconWhenClosed: Bool = false,
         presets: [ScanPreset] = ScanPreset.builtInDefaults,
         recentHistory: [ScanHistoryEntry] = []
     ) {
@@ -287,12 +254,14 @@ public struct DS785WAppConfig: Codable, Sendable {
         self.autoScanWhenPaperLoaded = autoScanWhenPaperLoaded
         self.paperWatchIntervalSeconds = paperWatchIntervalSeconds
         self.listenPushScanButtons = listenPushScanButtons
+        self.showMenuBarExtra = showMenuBarExtra
+        self.hideDockIconWhenClosed = hideDockIconWhenClosed
         self.presets = presets
         self.recentHistory = recentHistory
     }
 }
 
-public final class ScanPresetStore {
+public final class ScanPresetStore: @unchecked Sendable {
     public static let shared = ScanPresetStore()
 
     public let configURL: URL
@@ -318,8 +287,12 @@ public final class ScanPresetStore {
     }
 
     public func load() -> DS785WAppConfig {
-        lock.lock()
-        defer { lock.unlock() }
+        lock.withLock {
+            loadUnlocked()
+        }
+    }
+
+    private func loadUnlocked() -> DS785WAppConfig {
         guard let data = try? Data(contentsOf: configURL),
               var decoded = try? JSONDecoder().decode(DS785WAppConfig.self, from: data) else {
             let initial = DS785WAppConfig()
@@ -376,6 +349,9 @@ public final class ScanPresetStore {
                             decoded.presets[idx].postProcessing.pdfJPEGCompressionQuality = 0.85
                             decoded.presets[idx].summary = ScanPreset.builtInDefaults[0].summary
                         }
+                        if savedVersion < 11 && decoded.presets[idx].assignedButtonID == 1 {
+                            decoded.presets[idx].assignedButtonID = nil
+                        }
                     }
                     if decoded.presets[idx].id == "hq-1200" || decoded.presets[idx].id == "hq-600" {
                         decoded.presets[idx].id = "hq-600"
@@ -398,57 +374,56 @@ public final class ScanPresetStore {
                             }
                             decoded.presets[idx].summary = ScanPreset.builtInDefaults[1].summary
                         }
+                        if savedVersion < 11 && decoded.presets[idx].assignedButtonID == 2 {
+                            decoded.presets[idx].assignedButtonID = nil
+                        }
                     }
                 }
             }
             decoded.schemaVersion = DS785WAppConfig.currentSchemaVersion
             saveUnlocked(decoded)
-        } else {
-            // Ensure PDF output format remains locked across the two profiles.
-            var didFixFormat = false
-            for idx in decoded.presets.indices where decoded.presets[idx].outputRule.format != .searchablePDF {
-                decoded.presets[idx].outputRule.format = .searchablePDF
-                didFixFormat = true
-            }
-            if didFixFormat {
-                saveUnlocked(decoded)
-            }
         }
         return decoded
     }
 
     public func save(_ config: DS785WAppConfig) {
-        lock.lock()
-        defer { lock.unlock() }
-        saveUnlocked(config)
+        lock.withLock {
+            saveUnlocked(config)
+        }
     }
 
     public func upsertPreset(_ preset: ScanPreset) {
-        var cfg = load()
-        if let idx = cfg.presets.firstIndex(where: { $0.id == preset.id }) {
-            cfg.presets[idx] = preset
-        } else {
-            cfg.presets.append(preset)
+        lock.withLock {
+            var cfg = loadUnlocked()
+            if let idx = cfg.presets.firstIndex(where: { $0.id == preset.id }) {
+                cfg.presets[idx] = preset
+            } else {
+                cfg.presets.append(preset)
+            }
+            saveUnlocked(cfg)
         }
-        save(cfg)
     }
 
     public func deletePreset(id: String) {
-        var cfg = load()
-        cfg.presets.removeAll { $0.id == id }
-        if cfg.presets.isEmpty {
-            cfg.presets = ScanPreset.builtInDefaults
+        lock.withLock {
+            var cfg = loadUnlocked()
+            cfg.presets.removeAll { $0.id == id }
+            if cfg.presets.isEmpty {
+                cfg.presets = ScanPreset.builtInDefaults
+            }
+            saveUnlocked(cfg)
         }
-        save(cfg)
     }
 
     public func appendHistory(_ entry: ScanHistoryEntry) {
-        var cfg = load()
-        cfg.recentHistory.insert(entry, at: 0)
-        if cfg.recentHistory.count > 50 {
-            cfg.recentHistory = Array(cfg.recentHistory.prefix(50))
+        lock.withLock {
+            var cfg = loadUnlocked()
+            cfg.recentHistory.insert(entry, at: 0)
+            if cfg.recentHistory.count > 50 {
+                cfg.recentHistory = Array(cfg.recentHistory.prefix(50))
+            }
+            saveUnlocked(cfg)
         }
-        save(cfg)
     }
 
     private func saveUnlocked(_ config: DS785WAppConfig) {

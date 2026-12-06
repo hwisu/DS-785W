@@ -3,6 +3,7 @@ import Foundation
 import CoreGraphics
 import CoreText
 import ImageIO
+import ScannerDriverKit
 import UniformTypeIdentifiers
 import Vision
 
@@ -177,7 +178,7 @@ public final class VisionProPipeline: @unchecked Sendable {
         }
 
         guard totalInputCount > 0, !outcomes.isEmpty else {
-            throw DS785WBridgeError.scanFailed(message: "수신된 페이지가 없습니다. 급지대(ADF)에 용지를 넣어주세요.")
+            throw DS785WBridgeError.adfPaperEmpty
         }
 
         return try finalizeAndSave(

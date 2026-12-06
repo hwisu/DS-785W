@@ -11,8 +11,12 @@
 struct ds785w_usb_handle {
     IOUSBDeviceInterface **device;
     IOUSBInterfaceInterface182 **interface;
+    int device_opened;
     UInt8 bulk_in_pipe;
     UInt8 bulk_out_pipe;
+    UInt8 interrupt_in_pipe;
+    UInt16 interrupt_max_pkt;
+    CFRunLoopSourceRef interrupt_async_source;
 };
 
 static int read_cf_int32_prop(io_service_t service, CFStringRef key, int32_t *out_val) {
@@ -143,29 +147,36 @@ ds785w_usb_handle_t *ds785w_usb_open(
         return NULL;
     }
 
-    // Retry briefly if another process is releasing the USB device handle.
-    IOReturn ior = kIOReturnError;
-    for (int attempt = 0; attempt < 20; attempt++) {
-        ior = (*dev)->USBDeviceOpen(dev);
-        if (ior == kIOReturnSuccess) break;
-        if (ior != kIOReturnExclusiveAccess) break;
-        usleep(100000);
-    }
-    if (ior != kIOReturnSuccess) {
-        (*dev)->Release(dev);
-        if (out_err) *out_err = (ior == kIOReturnExclusiveAccess) ? 304 : 203;
-        return NULL;
-    }
-
-    // Ensure configuration 1 is active if device is unconfigured.
-    UInt8 num_configs = 0;
-    if ((*dev)->GetNumberOfConfigurations(dev, &num_configs) == kIOReturnSuccess && num_configs > 0) {
-        UInt8 cur_cfg = 0;
-        if ((*dev)->GetConfiguration(dev, &cur_cfg) != kIOReturnSuccess || cur_cfg == 0) {
-            IOUSBConfigurationDescriptorPtr cfg_desc = NULL;
-            if ((*dev)->GetConfigurationDescriptorPtr(dev, 0, &cfg_desc) == kIOReturnSuccess && cfg_desc) {
-                (*dev)->SetConfiguration(dev, cfg_desc->bConfigurationValue);
+    // Check active configuration first; CreateInterfaceIterator does not require USBDeviceOpen
+    // when configuration 1 is already active, avoiding false exclusive-access conflicts with macOS daemons.
+    int device_opened = 0;
+    UInt8 cur_cfg = 0;
+    IOReturn cfg_kr = (*dev)->GetConfiguration(dev, &cur_cfg);
+    if (cfg_kr != kIOReturnSuccess || cur_cfg == 0) {
+        IOReturn open_kr = kIOReturnError;
+        for (int attempt = 0; attempt < 20; attempt++) {
+            open_kr = (*dev)->USBDeviceOpen(dev);
+            if (open_kr == kIOReturnSuccess) {
+                device_opened = 1;
+                break;
             }
+            if (open_kr != kIOReturnExclusiveAccess) break;
+            usleep(100000);
+        }
+        if (device_opened) {
+            UInt8 num_configs = 0;
+            if ((*dev)->GetNumberOfConfigurations(dev, &num_configs) == kIOReturnSuccess && num_configs > 0) {
+                if ((*dev)->GetConfiguration(dev, &cur_cfg) != kIOReturnSuccess || cur_cfg == 0) {
+                    IOUSBConfigurationDescriptorPtr cfg_desc = NULL;
+                    if ((*dev)->GetConfigurationDescriptorPtr(dev, 0, &cfg_desc) == kIOReturnSuccess && cfg_desc) {
+                        (*dev)->SetConfiguration(dev, cfg_desc->bConfigurationValue);
+                    }
+                }
+            }
+        } else if (cfg_kr == kIOReturnSuccess && cur_cfg == 0) {
+            (*dev)->Release(dev);
+            if (out_err) *out_err = (open_kr == kIOReturnExclusiveAccess) ? 304 : 203;
+            return NULL;
         }
     }
 
@@ -176,16 +187,18 @@ ds785w_usb_handle_t *ds785w_usb_open(
     req.bAlternateSetting = kIOUSBFindInterfaceDontCare;
 
     io_iterator_t if_iter = 0;
-    ior = (*dev)->CreateInterfaceIterator(dev, &req, &if_iter);
+    IOReturn ior = (*dev)->CreateInterfaceIterator(dev, &req, &if_iter);
     if (ior != kIOReturnSuccess || if_iter == 0) {
-        (*dev)->USBDeviceClose(dev);
+        if (device_opened) (*dev)->USBDeviceClose(dev);
         (*dev)->Release(dev);
         if (out_err) *out_err = 203;
         return NULL;
     }
 
     IOUSBInterfaceInterface182 **intf = NULL;
-    UInt8 bulk_in = 0, bulk_out = 0;
+    UInt8 bulk_in = 0, bulk_out = 0, intr_in = 0;
+    UInt16 intr_max_pkt = 0;
+    IOReturn last_if_open_err = kIOReturnError;
     io_service_t if_svc = 0;
     while ((if_svc = IOIteratorNext(if_iter)) != 0) {
         IOCFPlugInInterface **if_plug = NULL;
@@ -197,7 +210,15 @@ ds785w_usb_handle_t *ds785w_usb_open(
             if (ihr == 0 && cand) {
                 UInt8 if_num = 0xFF;
                 if ((*cand)->GetInterfaceNumber(cand, &if_num) == kIOReturnSuccess && if_num == 0) {
-                    if ((*cand)->USBInterfaceOpen(cand) == kIOReturnSuccess) {
+                    IOReturn if_kr = kIOReturnError;
+                    for (int attempt = 0; attempt < 20; attempt++) {
+                        if_kr = (*cand)->USBInterfaceOpen(cand);
+                        if (if_kr == kIOReturnSuccess) break;
+                        if (if_kr != kIOReturnExclusiveAccess) break;
+                        usleep(100000);
+                    }
+                    last_if_open_err = if_kr;
+                    if (if_kr == kIOReturnSuccess) {
                         UInt8 num_ep = 0;
                         if ((*cand)->GetNumEndpoints(cand, &num_ep) == kIOReturnSuccess) {
                             for (UInt8 p = 1; p <= num_ep; p++) {
@@ -207,6 +228,9 @@ ds785w_usb_handle_t *ds785w_usb_open(
                                     if (xfer == kUSBBulk) {
                                         if (dir == kUSBIn && bulk_in == 0) bulk_in = p;
                                         if (dir == kUSBOut && bulk_out == 0) bulk_out = p;
+                                    } else if (xfer == kUSBInterrupt && dir == kUSBIn && intr_in == 0) {
+                                        intr_in = p;
+                                        intr_max_pkt = max_pkt;
                                     }
                                 }
                             }
@@ -227,9 +251,9 @@ ds785w_usb_handle_t *ds785w_usb_open(
     IOObjectRelease(if_iter);
 
     if (!intf) {
-        (*dev)->USBDeviceClose(dev);
+        if (device_opened) (*dev)->USBDeviceClose(dev);
         (*dev)->Release(dev);
-        if (out_err) *out_err = 203;
+        if (out_err) *out_err = (last_if_open_err == kIOReturnExclusiveAccess) ? 304 : 203;
         return NULL;
     }
 
@@ -237,15 +261,24 @@ ds785w_usb_handle_t *ds785w_usb_open(
     if (!h) {
         (*intf)->USBInterfaceClose(intf);
         (*intf)->Release(intf);
-        (*dev)->USBDeviceClose(dev);
+        if (device_opened) (*dev)->USBDeviceClose(dev);
         (*dev)->Release(dev);
         if (out_err) *out_err = 203;
         return NULL;
     }
     h->device = dev;
     h->interface = intf;
+    h->device_opened = device_opened;
     h->bulk_in_pipe = bulk_in;
     h->bulk_out_pipe = bulk_out;
+    h->interrupt_in_pipe = intr_in;
+    h->interrupt_max_pkt = intr_max_pkt;
+    if (intr_in != 0) {
+        CFRunLoopSourceRef async_src = NULL;
+        if ((*intf)->CreateInterfaceAsyncEventSource(intf, &async_src) == kIOReturnSuccess && async_src) {
+            h->interrupt_async_source = async_src;
+        }
+    }
     return h;
 }
 
@@ -301,16 +334,118 @@ int ds785w_usb_read(
     return (total == want) ? 0 : -2;
 }
 
+typedef struct {
+    volatile int done;
+    IOReturn status;
+    uint32_t transferred;
+    CFRunLoopRef rl;
+} ds785w_intr_ctx_t;
+
+static void ds785w_intr_callback(void *refcon, IOReturn result, void *arg0) {
+    ds785w_intr_ctx_t *ctx = (ds785w_intr_ctx_t *)refcon;
+    if (!ctx) return;
+    ctx->status = result;
+    ctx->transferred = (uint32_t)(uintptr_t)arg0;
+    ctx->done = 1;
+    if (ctx->rl) {
+        CFRunLoopStop(ctx->rl);
+    }
+}
+
+int ds785w_usb_has_interrupt_pipe(ds785w_usb_handle_t *handle) {
+    return (handle && handle->interface && handle->interrupt_in_pipe != 0 && handle->interrupt_async_source != NULL) ? 1 : 0;
+}
+
+int ds785w_usb_read_interrupt(
+    ds785w_usb_handle_t *handle,
+    void *buf,
+    uint32_t *inout_len,
+    uint32_t timeout_ms
+) {
+    if (!handle || !handle->interface || !buf || !inout_len) return -1;
+    uint32_t cap = *inout_len;
+    *inout_len = 0;
+    if (handle->interrupt_in_pipe == 0 || !handle->interrupt_async_source || cap == 0) {
+        return 1; // No interrupt endpoint available; behave as clean no-event timeout
+    }
+
+    CFStringRef mode = CFSTR("com.ds785w.usb.interrupt");
+    CFRunLoopRef rl = CFRunLoopGetCurrent();
+    CFRunLoopAddSource(rl, handle->interrupt_async_source, mode);
+
+    uint8_t tmp[64];
+    memset(tmp, 0, sizeof(tmp));
+    UInt32 req_sz = handle->interrupt_max_pkt;
+    if (req_sz < 8) req_sz = 8;
+    if (req_sz > sizeof(tmp)) req_sz = sizeof(tmp);
+
+    ds785w_intr_ctx_t ctx;
+    ctx.done = 0;
+    ctx.status = kIOReturnAborted;
+    ctx.transferred = 0;
+    ctx.rl = rl;
+
+    IOReturn kr = (*handle->interface)->ReadPipeAsync(
+        handle->interface,
+        handle->interrupt_in_pipe,
+        tmp,
+        req_sz,
+        ds785w_intr_callback,
+        &ctx
+    );
+    if (kr != kIOReturnSuccess) {
+        CFRunLoopRemoveSource(rl, handle->interrupt_async_source, mode);
+        return (int)kr;
+    }
+
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + ((double)timeout_ms / 1000.0);
+    while (!ctx.done) {
+        CFAbsoluteTime remaining = deadline - CFAbsoluteTimeGetCurrent();
+        if (remaining <= 0.0) break;
+        CFRunLoopRunInMode(mode, remaining, true);
+    }
+
+    if (!ctx.done) {
+        (*handle->interface)->AbortPipe(handle->interface, handle->interrupt_in_pipe);
+        for (int drain = 0; drain < 6 && !ctx.done; drain++) {
+            CFRunLoopRunInMode(mode, 0.05, true);
+        }
+    }
+
+    CFRunLoopRemoveSource(rl, handle->interrupt_async_source, mode);
+
+    if (ctx.done && ctx.status == kIOReturnSuccess && ctx.transferred > 0) {
+        uint32_t copy_len = ctx.transferred < cap ? ctx.transferred : cap;
+        memcpy(buf, tmp, copy_len);
+        *inout_len = copy_len;
+        return 0;
+    }
+    if (!ctx.done || ctx.status == kIOReturnAborted || ctx.status == kIOUSBTransactionTimeout) {
+        *inout_len = 0;
+        return 1;
+    }
+    return (int)ctx.status;
+}
+
 void ds785w_usb_close(ds785w_usb_handle_t *handle) {
     if (!handle) return;
     // Note: Per macOS 11+ Apple Silicon XHCI behavior, do NOT send CLEAR_FEATURE(ENDPOINT_HALT) on normal close.
     if (handle->interface) {
+        if (handle->interrupt_in_pipe != 0) {
+            (*handle->interface)->AbortPipe(handle->interface, handle->interrupt_in_pipe);
+        }
+        if (handle->interrupt_async_source) {
+            CFRelease(handle->interrupt_async_source);
+            handle->interrupt_async_source = NULL;
+        }
         (*handle->interface)->USBInterfaceClose(handle->interface);
         (*handle->interface)->Release(handle->interface);
         handle->interface = NULL;
     }
     if (handle->device) {
-        (*handle->device)->USBDeviceClose(handle->device);
+        if (handle->device_opened) {
+            (*handle->device)->USBDeviceClose(handle->device);
+        }
         (*handle->device)->Release(handle->device);
         handle->device = NULL;
     }

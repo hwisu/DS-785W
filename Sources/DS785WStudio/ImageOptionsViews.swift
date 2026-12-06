@@ -46,7 +46,7 @@ struct ImageOptionsCard: View {
                             title: { $0.displayName }) { v in
                 vm.updateAdjustments { $0.textEnhancement = v }
             }
-            OptionPickerRow(vm: vm, label: "기울기 보정", compare: nil,
+            OptionPickerRow(vm: vm, label: "기울기 보정", compare: .deskew,
                             selection: adj.deskew, values: ImageAdjustments.DeskewMode.allCases,
                             title: { $0.displayName }) { v in
                 vm.updateAdjustments { $0.deskew = v }
@@ -156,26 +156,36 @@ struct ImageOptionsCard: View {
                     }
 
                     if vm.workingPreset.postProcessing.skipBlankPagesSoftware {
-                        OptionPickerRow(vm: vm, label: "빈 페이지 감도", compare: nil,
-                                        selection: adj.blankSensitivity, values: ImageAdjustments.BlankSensitivity.allCases,
-                                        title: { $0.displayName }) { v in
-                            vm.updateAdjustments(markCustom: false) { $0.blankSensitivity = v }
+                        VStack(alignment: .leading, spacing: 3) {
+                            OptionPickerRow(vm: vm, label: "빈 페이지 감도", compare: nil,
+                                            selection: adj.blankSensitivity, values: ImageAdjustments.BlankSensitivity.allCases,
+                                            title: { $0.displayName }) { v in
+                                vm.updateAdjustments(markCustom: false) { $0.blankSensitivity = v }
+                            }
+                            .help("높을수록 점·얼룩만 있는 면도 빈 페이지로 보고 건너뜁니다")
+                            Text(blankSensitivityGuide(adj.blankSensitivity))
+                                .font(.system(size: ui.badgeSize))
+                                .foregroundStyle(.secondary)
                         }
-                        .help("높을수록 점·얼룩만 있는 면도 빈 페이지로 보고 건너뜁니다")
                     }
 
                     if vm.outputColorMode == .mono1 || vm.outputColorMode == .autoColor {
-                        HStack(spacing: 6) {
-                            PlainSliderRow(
-                                label: "흑백 임계값",
-                                valueText: "\(adj.bwThreshold)",
-                                value: Binding(
-                                    get: { Double(adj.bwThreshold) },
-                                    set: { v in vm.updateAdjustments { $0.bwThreshold = Int(v.rounded()) } }
-                                ),
-                                range: 60...200
-                            )
-                            CompareButton(vm: vm, kind: .bwThreshold)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                PlainSliderRow(
+                                    label: "흑백 진하기",
+                                    valueText: "\(adj.bwThreshold)",
+                                    value: Binding(
+                                        get: { Double(adj.bwThreshold) },
+                                        set: { v in vm.updateAdjustments { $0.bwThreshold = Int(v.rounded()) } }
+                                    ),
+                                    range: 60...200
+                                )
+                                CompareButton(vm: vm, kind: .bwThreshold)
+                            }
+                            Text("낮을수록 배경 잡티가 줄고, 높을수록 흐린 연필·영수증 글씨가 진해집니다.")
+                                .font(.system(size: ui.badgeSize))
+                                .foregroundStyle(.secondary)
                         }
                     }
 
@@ -204,6 +214,17 @@ struct ImageOptionsCard: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    private func blankSensitivityGuide(_ sensitivity: ImageAdjustments.BlankSensitivity) -> String {
+        switch sensitivity {
+        case .low:
+            return "낮음: 거의 완전히 하얀 면만 건너뜁니다 (흐린 메모·연필 글씨 보호)."
+        case .standard:
+            return "보통(권장): 뒷면 비침이나 작은 점만 있는 빈 뒷면을 자동으로 제거합니다."
+        case .high:
+            return "높음: 얼룩·테두리 그림자·아주 적은 글씨만 있는 면까지 적극적으로 건너뜁니다."
         }
     }
 }
@@ -486,7 +507,7 @@ struct OptionPickerRow<Value: Hashable>: View {
 // MARK: Side-by-side comparison of every value of one option
 
 enum CompareKind: String, Identifiable {
-    case backgroundRemoval, textEnhancement, dropout, colorEnhance, descreening, edgeFill, bwThreshold, punchHoles
+    case backgroundRemoval, textEnhancement, deskew, dropout, colorEnhance, descreening, edgeFill, bwThreshold, punchHoles, gamma, colorMode
     var id: String { rawValue }
 
     var title: String {
@@ -494,11 +515,14 @@ enum CompareKind: String, Identifiable {
         case .punchHoles: return "펀치 구멍 제거"
         case .backgroundRemoval: return "배경 제거"
         case .textEnhancement: return "텍스트 향상"
+        case .deskew: return "기울기 보정"
         case .dropout: return "색 제거 (드롭아웃)"
         case .colorEnhance: return "색 강조"
         case .descreening: return "망점 제거"
         case .edgeFill: return "가장자리 채우기"
-        case .bwThreshold: return "흑백 임계값"
+        case .bwThreshold: return "흑백 진하기 (임계값)"
+        case .gamma: return "감마 (중간톤 밝기)"
+        case .colorMode: return "색상 모드"
         }
     }
 
@@ -507,11 +531,14 @@ enum CompareKind: String, Identifiable {
         case .punchHoles: return "가장자리 30mm 안의 둥근 펀치 구멍(지름 4~10mm)을 찾아 주변 종이색으로 채웁니다. 도장·글자는 건드리지 않습니다."
         case .backgroundRemoval: return "누런 종이·조명 얼룩·뒷면 비침을 흰 배경으로 정리합니다."
         case .textEnhancement: return "흐린 글자 윤곽을 선명하게 합니다. 높음은 작은 글씨에 유리하지만 사진 노이즈가 늘 수 있습니다."
+        case .deskew: return "비뚤어지게 들어간 종이를 똑바로 세웁니다. '용지'는 종이 테두리 기준, '용지+내용'은 인쇄된 글줄 방향까지 함께 바로잡습니다."
         case .dropout: return "선택한 색(빨간 서식 칸·도장 등)을 지우고 나머지 글씨만 남깁니다. 회색조·흑백 전용."
         case .colorEnhance: return "선택한 색을 진하게 남깁니다 (빨간 펜 첨삭·도장 강조). 회색조·흑백 전용."
         case .descreening: return "인쇄물 사진의 망점이 만드는 물결무늬를 없앱니다. 글자가 약간 부드러워집니다."
         case .edgeFill: return "가장자리의 그림자·구멍 자국을 단색으로 덮습니다."
-        case .bwThreshold: return "낮을수록 흐린 글자가 사라지고, 높을수록 배경 얼룩까지 검게 남습니다."
+        case .bwThreshold: return "흰 배경과 검은 글씨를 가르는 기준값입니다. 낮을수록 배경 잡티가 줄고, 높을수록 흐린 연필·영수증 글씨가 진해집니다."
+        case .gamma: return "가장 밝은 흰색과 가장 어두운 검은색은 유지하면서 중간톤(회색 음영·연필 글씨·사진 명암)만 밝히거나 어둡게 조절합니다."
+        case .colorMode: return "문서 성격에 맞는 색상 저장 방식입니다. '자동'은 페이지마다 컬러·회색조·흑백을 스스로 구분해 용량과 화질을 모두 잡습니다."
         }
     }
 
@@ -519,11 +546,15 @@ enum CompareKind: String, Identifiable {
         switch self {
         case .textEnhancement, .bwThreshold:
             return .textAndBleed
-        case .descreening:
+        case .descreening, .gamma:
             return .diagramAndHalftone
-        case .backgroundRemoval, .dropout, .colorEnhance, .edgeFill, .punchHoles:
+        case .backgroundRemoval, .deskew, .dropout, .colorEnhance, .edgeFill, .punchHoles, .colorMode:
             return .fullPage
         }
+    }
+
+    var supportsFocusCrop: Bool {
+        self != .deskew
     }
 
     /// Short per-candidate guidance + measured pixel effect line shown below each comparison tile.
@@ -548,6 +579,12 @@ enum CompareKind: String, Identifiable {
             case "표준": return "책·일반 문서 권장 (\(sharp))"
             default: return "작은 각주·흐린 글씨 강화 (\(sharp))"
             }
+        case .deskew:
+            switch label {
+            case "끔": return "원본 기울기 그대로 유지"
+            case "용지": return "종이 테두리 기준으로 수평 맞춤"
+            default: return "종이 테두리 + 인쇄된 글줄까지 정밀 보정"
+            }
         case .descreening:
             let drop = metrics.map { "망점 거칠기 -\(max(0, $0.halftoneReductionPercent))%" } ?? ""
             return label == "켬" ? "물결무늬 완화 (\(drop))" : "원본 디테일 유지"
@@ -560,9 +597,29 @@ enum CompareKind: String, Identifiable {
         case .edgeFill:
             return label == "없음" ? "테두리 원본 유지" : "가장자리 \(label)으로 정리"
         case .bwThreshold:
-            return "임계값 \(label) (높을수록 진하게)"
+            return "진하기 \(label) (높을수록 흐린 글씨 진하게)"
+        case .gamma:
+            switch label {
+            case "0.75": return "중간톤 어둡게 · 흐린 연필·도표 진하게"
+            case "1.00": return "표준 중간톤 (원본 균형)"
+            default: return "중간톤 밝게 · 어두운 사진·그림자 환하게"
+            }
+        case .colorMode:
+            switch label {
+            case "자동": return "페이지별 컬러·회색·흑백 자동 분리 (권장)"
+            case "컬러": return "도장·형광펜·사진 색 그대로 보존"
+            case "회색조": return "흑백 농담·도표 음영 유지 (용량 절약)"
+            default: return "순수 흑백 문서 · 파일 용량 최소화"
+            }
         }
     }
+
+    static let colorModeChoices: [(label: String, mode: ScanColorMode)] = [
+        ("자동", .autoColor),
+        ("컬러", .color24),
+        ("회색조", .grayscale8),
+        ("흑백", .mono1)
+    ]
 
     /// Candidate settings: one per option value, all other options unchanged.
     func candidates(from base: ImageAdjustments) -> [(String, ImageAdjustments)] {
@@ -579,6 +636,8 @@ enum CompareKind: String, Identifiable {
             return ImageAdjustments.Level.allCases.map { v in (v.displayName, with { $0.backgroundRemoval = v }) }
         case .textEnhancement:
             return ImageAdjustments.Level.allCases.map { v in (v.displayName, with { $0.textEnhancement = v }) }
+        case .deskew:
+            return ImageAdjustments.DeskewMode.allCases.map { v in (v.displayName, with { $0.deskew = v }) }
         case .dropout:
             return ImageAdjustments.ColorChannel.allCases.map { v in (v.displayName, with { $0.dropout = v; $0.colorEnhance = .none }) }
         case .colorEnhance:
@@ -589,6 +648,10 @@ enum CompareKind: String, Identifiable {
             return ImageAdjustments.EdgeFill.allCases.map { v in (v.displayName, with { $0.edgeFill = v }) }
         case .bwThreshold:
             return [96, 128, 160].map { t in ("\(t)", with { $0.bwThreshold = t }) }
+        case .gamma:
+            return [0.75, 1.00, 1.45].map { g in (String(format: "%.2f", g), with { $0.gamma = g }) }
+        case .colorMode:
+            return Self.colorModeChoices.map { ($0.label, base) }
         }
     }
 }
@@ -636,15 +699,17 @@ struct OptionComparePopover: View {
             HStack(spacing: 10) {
                 Text(kind.title).font(.system(size: ui.modeTitleSize, weight: .semibold))
                 Spacer()
-                Picker("영역", selection: $focus) {
-                    ForEach(PreviewFocusRegion.allCases) { r in
-                        Text(r.displayName).tag(r)
+                if kind.supportsFocusCrop {
+                    Picker("영역", selection: $focus) {
+                        ForEach(PreviewFocusRegion.allCases) { r in
+                            Text(r.displayName).tag(r)
+                        }
                     }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.regular)
+                    .frame(width: 280)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.regular)
-                .frame(width: 280)
             }
             Text(kind.explanation)
                 .font(.system(size: ui.secondarySize))
@@ -652,11 +717,23 @@ struct OptionComparePopover: View {
                 .fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .top, spacing: 12) {
                 ForEach(Array(candidates.enumerated()), id: \.offset) { idx, item in
-                    let isCurrent = item.1.normalizedForCompare == vm.adjustments.normalizedForCompare
+                    let isCurrent: Bool = {
+                        if kind == .colorMode, idx < CompareKind.colorModeChoices.count {
+                            return CompareKind.colorModeChoices[idx].mode == vm.outputColorMode
+                        }
+                        return item.1.normalizedForCompare == vm.adjustments.normalizedForCompare
+                    }()
                     let variant = idx < variants.count ? variants[idx] : nil
-                    let cropped = variant.map { OptionPreviewRenderer.crop($0.image, focus: focus) }
+                    let activeFocus: PreviewFocusRegion = kind.supportsFocusCrop ? focus : .fullPage
+                    let cropped = variant.map { OptionPreviewRenderer.crop($0.image, focus: activeFocus) }
+                    let tileWidth: CGFloat = candidates.count >= 4 ? 210 : 260
+                    let tileHeight: CGFloat = candidates.count >= 4 ? 148 : 176
                     Button {
-                        vm.updateAdjustments { $0 = item.1 }
+                        if kind == .colorMode, idx < CompareKind.colorModeChoices.count {
+                            vm.setColorMode(CompareKind.colorModeChoices[idx].mode)
+                        } else {
+                            vm.updateAdjustments { $0 = item.1 }
+                        }
                         dismiss()
                     } label: {
                         VStack(spacing: 6) {
@@ -664,7 +741,7 @@ struct OptionComparePopover: View {
                                 if let cropped {
                                     Image(decorative: cropped, scale: 1)
                                         .resizable()
-                                        .interpolation(focus == .fullPage ? .high : .none)
+                                        .interpolation(activeFocus == .fullPage ? .high : .none)
                                         .aspectRatio(contentMode: .fit)
                                         .padding(3)
                                         .background(Color.white)
@@ -675,7 +752,7 @@ struct OptionComparePopover: View {
                                         .overlay(ProgressView().controlSize(.small))
                                 }
                             }
-                            .frame(width: 260, height: 176)
+                            .frame(width: tileWidth, height: tileHeight)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 5)
                                     .stroke(isCurrent ? Color.accentColor : Color.white, lineWidth: isCurrent ? 2.5 : 1.5)
@@ -686,7 +763,7 @@ struct OptionComparePopover: View {
                                 .font(.system(size: ui.badgeSize).monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
-                                .frame(width: 256)
+                                .frame(width: tileWidth - 4)
                         }
                     }
                     .buttonStyle(.plain)
@@ -698,7 +775,35 @@ struct OptionComparePopover: View {
         }
         .padding(16)
         .task {
-            variants = await vm.renderVariants(candidates.map(\.1))
+            switch kind {
+            case .deskew:
+                let baseAdj = vm.adjustments
+                let mode = vm.outputColorMode
+                let pipe = vm.workingPreset.scanParameters.pipelineMode
+                variants = await Task.detached(priority: .userInitiated) {
+                    let rendered = OptionPreviewRenderer.render(baseAdj, colorMode: mode, pipelineMode: pipe)
+                    let before = OptionPreviewRenderer.renderOriginal(colorMode: mode)
+                    let m = OptionPreviewRenderer.measureMetrics(before: before, after: rendered, adjustments: baseAdj, colorMode: mode, pipelineMode: pipe)
+                    return [
+                        (OptionPreviewRenderer.renderSkewedSample(angleDegrees: 3.4, innerTiltDegrees: 0.0, source: rendered), m),
+                        (OptionPreviewRenderer.renderSkewedSample(angleDegrees: 0.0, innerTiltDegrees: 1.6, source: rendered), m),
+                        (OptionPreviewRenderer.renderSkewedSample(angleDegrees: 0.0, innerTiltDegrees: 0.0, source: rendered), m)
+                    ]
+                }.value
+            case .colorMode:
+                let baseAdj = vm.adjustments
+                let pipe = vm.workingPreset.scanParameters.pipelineMode
+                variants = await Task.detached(priority: .userInitiated) {
+                    CompareKind.colorModeChoices.map { choice in
+                        let before = OptionPreviewRenderer.renderOriginal(colorMode: choice.mode)
+                        let after = OptionPreviewRenderer.render(baseAdj, colorMode: choice.mode, pipelineMode: pipe)
+                        let metrics = OptionPreviewRenderer.measureMetrics(before: before, after: after, adjustments: baseAdj, colorMode: choice.mode, pipelineMode: pipe)
+                        return (after, metrics)
+                    }
+                }.value
+            default:
+                variants = await vm.renderVariants(candidates.map(\.1))
+            }
         }
     }
 }
@@ -754,27 +859,37 @@ struct ToneSliders: View {
                     .controlSize(.regular)
                     .disabled(!adj.hasToneCurve)
             }
-            PlainSliderRow(
-                label: "밝기",
-                valueText: adj.brightness > 0 ? "+\(adj.brightness)" : "\(adj.brightness)",
-                value: Binding(get: { Double(adj.brightness) }, set: { v in vm.updateAdjustments { $0.brightness = Int((v / 5).rounded() * 5) } }),
-                range: -100...100
-            )
-            PlainSliderRow(
-                label: "대비",
-                valueText: adj.contrast > 0 ? "+\(adj.contrast)" : "\(adj.contrast)",
-                value: Binding(get: { Double(adj.contrast) }, set: { v in vm.updateAdjustments { $0.contrast = Int((v / 5).rounded() * 5) } }),
-                range: -100...100
-            )
-            PlainSliderRow(
-                label: "감마",
-                valueText: String(format: "%.2f", adj.gamma),
-                value: Binding(get: { adj.gamma }, set: { v in vm.updateAdjustments { $0.gamma = (v * 20).rounded() / 20 } }),
-                range: 0.5...2.5
-            )
-            Text("위 '전/후' 미리보기에 바로 반영됩니다.")
+            HStack(spacing: 6) {
+                PlainSliderRow(
+                    label: "밝기",
+                    valueText: adj.brightness > 0 ? "+\(adj.brightness)" : "\(adj.brightness)",
+                    value: Binding(get: { Double(adj.brightness) }, set: { v in vm.updateAdjustments { $0.brightness = Int((v / 5).rounded() * 5) } }),
+                    range: -100...100
+                )
+                Color.clear.frame(width: 26, height: 1)
+            }
+            HStack(spacing: 6) {
+                PlainSliderRow(
+                    label: "대비",
+                    valueText: adj.contrast > 0 ? "+\(adj.contrast)" : "\(adj.contrast)",
+                    value: Binding(get: { Double(adj.contrast) }, set: { v in vm.updateAdjustments { $0.contrast = Int((v / 5).rounded() * 5) } }),
+                    range: -100...100
+                )
+                Color.clear.frame(width: 26, height: 1)
+            }
+            HStack(spacing: 6) {
+                PlainSliderRow(
+                    label: "감마 (중간톤)",
+                    valueText: String(format: "%.2f", adj.gamma),
+                    value: Binding(get: { adj.gamma }, set: { v in vm.updateAdjustments { $0.gamma = (v * 20).rounded() / 20 } }),
+                    range: 0.5...2.5
+                )
+                CompareButton(vm: vm, kind: .gamma)
+            }
+            Text("감마는 흰색·검은색은 유지하고 중간 밝기(회색·연필·사진 명암)만 조절합니다 · 위 '전/후' 미리보기에 바로 반영됩니다.")
                 .font(.system(size: ui.badgeSize))
                 .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

@@ -8,6 +8,14 @@ let package = Package(
     ],
     products: [
         .library(
+            name: "ScannerDriverKit",
+            targets: ["ScannerDriverKit"]
+        ),
+        .library(
+            name: "DocumentScanPipeline",
+            targets: ["DocumentScanPipeline"]
+        ),
+        .library(
             name: "DS785WCore",
             targets: ["DS785WCore"]
         ),
@@ -28,32 +36,56 @@ let package = Package(
                 .linkedFramework("CoreFoundation")
             ]
         ),
+        // Layer 1: Pure hardware scanner driver (USB IOKit, ESC/I-2, eSCL AirScan, Push Scan, model profiles).
+        // Strictly free of AppKit, Accelerate, Vision, presets, or UI code so headless daemons & ICA modules can link it directly.
         .target(
-            name: "DS785WCore",
+            name: "ScannerDriverKit",
             dependencies: ["CDS785WUSB"],
-            // Only frameworks actually used (others are autolinked via `import`). Dropping unused CoreImage,
-            // PDFKit and ImageCaptureCore avoids loading/initializing them at every app launch.
+            linkerSettings: [
+                .linkedFramework("Foundation"),
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreServices"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("Network")
+            ]
+        ),
+        // Layer 2: Pure document image restoration, Vision OCR, and PDF/TIFF/PNG/JPEG export pipeline.
+        // Strictly free of hardware I/O and AppKit.
+        .target(
+            name: "DocumentScanPipeline",
+            dependencies: ["ScannerDriverKit"],
             linkerSettings: [
                 .linkedFramework("Foundation"),
                 .linkedFramework("Accelerate"),
-                .linkedFramework("AppKit"),
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreText"),
                 .linkedFramework("ImageIO"),
-                .linkedFramework("Vision"),
-                .linkedFramework("Network")
+                .linkedFramework("Vision")
+            ]
+        ),
+        // Layer 3: Headless workflow orchestration, preset persistence, CLI parsing, and LaunchAgent support.
+        // Re-exports ScannerDriverKit & DocumentScanPipeline for full backward compatibility; still AppKit-free.
+        .target(
+            name: "DS785WCore",
+            dependencies: ["ScannerDriverKit", "DocumentScanPipeline"],
+            linkerSettings: [
+                .linkedFramework("Foundation"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO")
             ]
         ),
         .executableTarget(
             name: "DS785WCLI",
-            dependencies: ["DS785WCore"]
+            dependencies: ["ScannerDriverKit", "DocumentScanPipeline", "DS785WCore"]
         ),
         .executableTarget(
             name: "DS785WStudio",
-            dependencies: ["DS785WCore"]
+            dependencies: ["ScannerDriverKit", "DocumentScanPipeline", "DS785WCore"]
         ),
         .testTarget(
             name: "DS785WCoreTests",
-            dependencies: ["DS785WCore"]
+            dependencies: ["ScannerDriverKit", "DocumentScanPipeline", "DS785WCore"]
         )
     ]
 )
